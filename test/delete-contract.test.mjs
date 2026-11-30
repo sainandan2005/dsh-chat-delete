@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { deleteChat } from '../index.js'
+import { deleteChat, reconcileStaleReferences } from '../index.js'
 
 const root = mkdtempSync(join(tmpdir(), 'chat-delete-test-'))
 const calls = []
@@ -44,16 +44,21 @@ const fixtures = [target, child, grandchild, unrelated, ungrouped, idle, quick, 
  * @param {object} options
  * @param {string[]} options.running - ids whose Agent is inside a turn.
  * @param {string[]} options.resident - ids whose Agent is loaded but idle.
+ * @param {string[]} options.stored - ids with a resident Session but no Agent.
  * @param {string[]} options.stubborn - running ids that ignore cancellation.
  * @param {string[]} options.archived - ids in the registry's archive set.
  * @param {string[]} options.pinned - ids in the registry's pin set.
  * @param {object[]} options.workspaces - workspaces the registry lists.
  */
-function fakeContext({ running = [], resident = [], stubborn: unmovable = [], archived = [], pinned = [], workspaces = [] } = {}) {
+function fakeContext({
+  running = [], resident = [], stored = [], stubborn: unmovable = [], archived = [], pinned = [], workspaces = [],
+  events = [],
+} = {}) {
   const headers = fixtures.map(entry => entry.header)
   const byId = new Map(fixtures.map(entry => [entry.header.id, entry]))
   const state = { archived: [...archived], pinned: [...pinned] }
   const statuses = new Map([...running.map(id => [id, 'running']), ...resident.map(id => [id, 'idle'])])
+  const liveIds = new Set([...statuses.keys(), ...stored])
   const agentOf = (id) => {
     if (!statuses.has(id)) return undefined
     return {
@@ -64,11 +69,20 @@ function fakeContext({ running = [], resident = [], stubborn: unmovable = [], ar
       },
     }
   }
+  const sessionOf = (id) => ({
+    id,
+    snapshotEvents: () => Array.from({ length: events.includes(id) ? 2 : 0 }, () => ({})),
+  })
   const ctx = {
     logger: { info: () => {}, warn: (message) => calls.push(['warn', message]) },
     get(name) {
       if (name === 'agents') return { get: agentOf }
-      if (name === 'sessions') return { get: () => undefined }
+      if (name === 'sessions') {
+        return {
+          get: id => (liveIds.has(id) ? sessionOf(id) : undefined),
+          list: () => [...liveIds].map(sessionOf),
+        }
+      }
       if (name === 'sessionPersistence') {
         return {
           async stat(id) {
@@ -152,16 +166,21 @@ const destructiveCalls = (list) => list.filter(call =>
 }
 
 // 2. A resident (loaded, idle) Agent is not a blocker: switching away from a
-//    chat leaves its Session loaded, and that must not refuse the delete.
+//    chat leaves its Session loaded, and that must not refuse the delete. The
+//    row cannot be unloaded, so it is hidden behind the archive filter instead
+//    of reappearing in Ungrouped.
 {
   calls.length = 0
-  const { ctx } = fakeContext({ resident: ['session-idle'] })
+  const { ctx, state } = fakeContext({ resident: ['session-idle'] })
   const result = await deleteChat(ctx, 'session-idle')
 
   assert.equal(result.stopped, 0)
+  assert.deepEqual(result.hidden, ['session-idle'], 'a resident row is reported as hidden')
   assert.equal(existsSync(idle.directory), false, 'the idle chat is deleted')
   assert.deepEqual(calls.filter(call => call[0] === 'cancel'), [],
     'an idle Agent is never interrupted')
+  assert.equal(state.archived.includes('session-idle'), true,
+    'the resident row stays in the archive set so the sidebar hides it')
 }
 
 // 3. A running turn is stopped first (the delete is the confirmation), and the
@@ -172,6 +191,7 @@ const destructiveCalls = (list) => list.filter(call =>
   const result = await deleteChat(ctx, 'session-quick', { runningGraceMs: 0 })
 
   assert.equal(result.stopped, 1)
+  assert.deepEqual(result.hidden, ['session-quick'])
   assert.equal(existsSync(quick.directory), false)
   assert.deepEqual(calls.filter(call => call[0] === 'cancel').map(call => call[1]), ['session-quick'])
 }
@@ -218,6 +238,7 @@ const destructiveCalls = (list) => list.filter(call =>
 
   assert.equal(result.alreadyGone, false, 'the log existed, so this is not a repair')
   assert.deepEqual(result.targets, ['session-ungrouped'])
+  assert.deepEqual(result.hidden, [], 'nothing is resident, so nothing is hidden')
   assert.equal(existsSync(ungrouped.directory), false, 'the ungrouped log is removed')
   assert.equal(existsSync(unrelated.directory), true, 'an unrelated chat is untouched')
   assert.deepEqual(calls.filter(call => call[0] === 'unarchive').map(call => call[1]), ['session-ungrouped'],
@@ -286,6 +307,71 @@ const destructiveCalls = (list) => list.filter(call =>
   assert.ok(order.indexOf('stat') < order.indexOf('cache'), 'log removal precedes cache cleanup')
   assert.ok(order.indexOf('cache') < order.indexOf('detach'), 'cache cleanup precedes bookkeeping')
   assert.equal(state.archived.includes('session-other'), false, 'the courtesy archive entry is cleared')
+}
+
+// 10. A resident Session whose log is already gone is the ghost of an earlier
+//     delete: deleting it again must not answer not-found, it must hide the row.
+{
+  calls.length = 0
+  const { ctx, state } = fakeContext({ resident: ['session-vanished'] })
+  const result = await deleteChat(ctx, 'session-vanished')
+
+  assert.equal(result.alreadyGone, true)
+  assert.deepEqual(result.hidden, ['session-vanished'])
+  assert.equal(state.archived.includes('session-vanished'), true,
+    'the resident ghost is hidden behind the archive filter')
+}
+
+// 11. Reconciliation drops archive and pin entries that no longer resolve, and
+//     leaves entries whose stored log still exists — or whose Session is still
+//     resident — untouched.
+{
+  calls.length = 0
+  const { ctx, state } = fakeContext({
+    archived: ['session-target', 'session-vanished'],
+    pinned: ['session-other', 'session-vanished'],
+  })
+  const result = await reconcileStaleReferences(ctx)
+
+  assert.deepEqual([...result.unarchived].sort(), ['session-vanished'])
+  assert.deepEqual(result.unpinned, ['session-vanished'])
+  assert.equal(state.archived.includes('session-target'), true, 'a stored log keeps its archive entry')
+  assert.equal(state.pinned.includes('session-other'), true, 'a stored log keeps its pin')
+}
+
+// 12. A resident ghost keeps its archive entry: the row is still listed, so the
+//     entry is what hides it until the process drops the Session.
+{
+  calls.length = 0
+  const { ctx, state } = fakeContext({ archived: ['session-vanished'], resident: ['session-vanished'] })
+  const result = await reconcileStaleReferences(ctx)
+
+  assert.deepEqual(result.unarchived, [], 'a resident ghost stays hidden')
+  assert.deepEqual(result.hidden, [], 'it is already archived, so nothing to add')
+  assert.equal(state.archived.includes('session-vanished'), true)
+}
+
+// 13. Reconciliation hides a visible resident ghost: a Session the Host still
+//     holds, with events, whose stored log is gone, and which nobody archived.
+{
+  calls.length = 0
+  const { ctx, state } = fakeContext({ resident: ['session-ghost'], events: ['session-ghost'] })
+  const result = await reconcileStaleReferences(ctx)
+
+  assert.deepEqual(result.hidden, ['session-ghost'])
+  assert.equal(state.archived.includes('session-ghost'), true,
+    'the ghost is moved behind the archive filter instead of showing in Ungrouped')
+}
+
+// 14. A blank resident Session — no events, not yet materialized — is left
+//     visible rather than being mistaken for a ghost.
+{
+  calls.length = 0
+  const { ctx, state } = fakeContext({ resident: ['session-blank'] })
+  const result = await reconcileStaleReferences(ctx)
+
+  assert.deepEqual(result.hidden, [])
+  assert.equal(state.archived.includes('session-blank'), false)
 }
 
 rmSync(root, { recursive: true, force: true })

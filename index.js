@@ -31,6 +31,16 @@ export const inject = ['webServer', 'connection']
 /** Absolute route path; the browser addresses the document-relative form. */
 const ROUTE_PATH = '/chat-delete/delete'
 
+/**
+ * Read-only companion route: the archived ids that still have a stored log.
+ *
+ * The bulk surface must act on chats that still exist. A delete of a resident
+ * chat leaves an archive entry behind only to hide a row the Host cannot
+ * unload; that id has no transcript, so the browser filters it out instead of
+ * offering a no-op delete.
+ */
+const ARCHIVED_PATH = '/chat-delete/archived'
+
 /** Delete requests are tiny JSON objects; anything larger is hostile. */
 const MAX_BODY_BYTES = 16 * 1024
 
@@ -124,6 +134,21 @@ function isRunning(ctx, sessionId) {
 }
 
 /**
+ * Whether the Host holds a Session object for this id.
+ *
+ * A plugin cannot release one: `AgentHandle.dispose()` is the creation
+ * capability's, and `ctx.agents.get()` returns a bare Agent. The roster
+ * (`sessionQuery.listSessions`) lists live Sessions even when their stored log
+ * is gone, so a deleted chat whose Session is still resident would otherwise
+ * reappear as a row. Deletion therefore hides that row behind the archive filter
+ * until the app restarts and the Session is no longer resident.
+ */
+function isLive(ctx, sessionId) {
+  return ctx.get('sessions')?.get(sessionId) !== undefined
+    || ctx.get('agents')?.get(sessionId) !== undefined
+}
+
+/**
  * Stop every running target the way the shipped archive flow does: the user's
  * own stop, `agent.cancel({ kind: 'user' })`, which also discards queued inbox
  * input. Nothing is awaited to settlement here; {@link settleRunning} waits.
@@ -160,6 +185,119 @@ async function settleRunning(ctx, targets, graceMs, pollMs = RUNNING_POLL_MS) {
     if (Date.now() >= deadline) return running
     await new Promise(resolve => { setTimeout(resolve, pollMs) })
   }
+}
+
+/**
+ * Drop durable references to Sessions whose stored log is gone and whose
+ * Session is not resident in this process.
+ *
+ * A delete of a resident chat keeps its archive entry so the row stays hidden
+ * (the Host cannot unload a live Session). Nothing can resolve that entry after
+ * a restart, so this pass — started once shortly after the plugin mounts, and
+ * again before the first delete — prunes it, along with stale pins. Only ids the
+ * persistence backend cannot resolve are touched: an archived chat whose log
+ * still exists is left exactly as it is.
+ *
+ * @param ctx - Host context.
+ * @returns the ids whose archive and pin entries were cleared.
+ */
+async function reconcileStaleReferences(ctx) {
+  const persistence = ctx.get('sessionPersistence')
+  const registry = ctx.get('workspaceRegistry')
+  if (persistence === undefined || registry === undefined) return { unarchived: [], unpinned: [], hidden: [] }
+  const sessions = ctx.get('sessions')?.list() ?? []
+  const live = new Set(sessions.map(session => session.id))
+  const unarchived = []
+  const unpinned = []
+  const hidden = []
+  for (const session of sessions) {
+    if (registry.archivedSessionIds.includes(session.id)) continue
+    let snapshot
+    try {
+      snapshot = await persistence.stat(session.id)
+    } catch {
+      // An unreadable artifact is not proof of absence; leave the row alone.
+      continue
+    }
+    if (snapshot !== undefined) continue
+    // A resident Session with events but no stored artifact is the ghost of an
+    // earlier delete: the roster lists it because the Host cannot unload it.
+    // Hide that row behind the archive filter; a blank Session (no events) is
+    // simply not materialized yet and stays visible.
+    let eventCount = 0
+    try {
+      eventCount = session.snapshotEvents().length
+    } catch {
+      continue
+    }
+    if (eventCount === 0) continue
+    try {
+      await registry.archiveSession(session.id, { stopActivity: true })
+      hidden.push(session.id)
+    } catch (error) {
+      ctx.logger.warn(`chat-delete: hiding the resident ghost '${session.id}' failed: ${String(error)}`)
+    }
+  }
+  for (const id of registry.archivedSessionIds) {
+    if (live.has(id)) continue
+    let snapshot
+    try {
+      snapshot = await persistence.stat(id)
+    } catch {
+      // An unreadable artifact is not proof of absence; leave the entry alone.
+      continue
+    }
+    if (snapshot !== undefined) continue
+    try {
+      await registry.unarchiveSession(id)
+      unarchived.push(id)
+    } catch (error) {
+      ctx.logger.warn(`chat-delete: dropping the stale archive entry for '${id}' failed: ${String(error)}`)
+    }
+  }
+  for (const id of registry.pinnedSessionIds) {
+    if (live.has(id)) continue
+    let snapshot
+    try {
+      snapshot = await persistence.stat(id)
+    } catch {
+      continue
+    }
+    if (snapshot !== undefined) continue
+    try {
+      await registry.unpinSession(id)
+      unpinned.push(id)
+    } catch (error) {
+      ctx.logger.warn(`chat-delete: dropping the stale pin entry for '${id}' failed: ${String(error)}`)
+    }
+  }
+  if (unarchived.length > 0 || unpinned.length > 0 || hidden.length > 0) {
+    ctx.logger.info(
+      `chat-delete: cleared ${String(unarchived.length)} stale archive and `
+      + `${String(unpinned.length)} stale pin entr${unarchived.length + unpinned.length === 1 ? 'y' : 'ies'}, `
+      + `hid ${String(hidden.length)} resident ghost(s)`,
+    )
+  }
+  return { unarchived, unpinned, hidden }
+}
+
+/**
+ * The archived Session ids that still resolve to a stored transcript.
+ *
+ * Nothing else on the wire tells the browser which archive entries are real
+ * chats: a resident ghost's entry exists only to hide its row, and the sidebar
+ * would otherwise offer to delete a chat that has no transcript left.
+ *
+ * @param ctx - Host context.
+ * @returns the ids, or undefined when session storage is not readable.
+ */
+async function reportArchived(ctx) {
+  const persistence = ctx.get('sessionPersistence')
+  const registry = ctx.get('workspaceRegistry')
+  if (persistence === undefined || registry === undefined) return undefined
+  const stored = new Set()
+  for (const entry of await persistence.list()) stored.add(entry.header.id)
+  return registry.archivedSessionIds.filter(id => stored.has(id))
 }
 
 /**
@@ -245,10 +383,14 @@ async function deleteChat(ctx, sessionId, options = {}) {
   const references = registryReferences(registry, sessionId)
   const snapshot = await persistence.stat(sessionId)
 
+  // A live Session whose log is already gone is the ghost of an earlier delete:
+  // the roster still lists it because the Host cannot unload it. Letting the
+  // delete run again archives that row instead of answering "no longer exists".
   if (snapshot === undefined
     && !references.archived
     && !references.pinned
-    && references.workspaces.length === 0) {
+    && references.workspaces.length === 0
+    && !isLive(ctx, sessionId)) {
     throw new DeleteError(404, 'chat-delete/not-found', `Session '${sessionId}' does not exist.`)
   }
 
@@ -346,7 +488,21 @@ async function deleteChat(ctx, sessionId, options = {}) {
       }
     }
     for (const id of targets) {
-      if (registry.archivedSessionIds.includes(id)) {
+      const archived = registry.archivedSessionIds.includes(id)
+      if (isLive(ctx, id)) {
+        // The Session is still resident, so the Host roster keeps listing it.
+        // The archive filter is the one lever that hides a row without
+        // unloading it: keep (or add) the entry so the sidebar stops showing a
+        // chat whose transcript is gone. A restart drops the Session, and the
+        // reconciliation pass then clears the entry.
+        if (!archived) {
+          try {
+            await registry.archiveSession(id, { stopActivity: true })
+          } catch (error) {
+            ctx.logger.warn(`chat-delete: hiding the resident row for '${id}' failed: ${String(error)}`)
+          }
+        }
+      } else if (archived) {
         try {
           await registry.unarchiveSession(id)
         } catch (error) {
@@ -363,11 +519,18 @@ async function deleteChat(ctx, sessionId, options = {}) {
     }
   }
 
-  return { removed, targets, stopped: stopped.length, alreadyGone: snapshot === undefined }
+  const hidden = targets.filter(id => isLive(ctx, id))
+  return {
+    removed,
+    targets,
+    stopped: stopped.length,
+    hidden,
+    alreadyGone: snapshot === undefined,
+  }
 }
 
 // Exported for the bundle's own contract test; the Loader ignores extra names.
-export { deleteChat }
+export { deleteChat, reconcileStaleReferences }
 
 /** Register the delete route behind the connection trust fence. */
 export function apply(ctx) {
@@ -379,6 +542,22 @@ export function apply(ctx) {
     res.end()
     return true
   }
+
+  // Entries left by an earlier process cannot resolve to a stored log. One pass
+  // shortly after mount keeps them from accumulating as invisible archive rows;
+  // the first delete awaits the same pass so a request never races it.
+  let reconciliation
+  const reconcile = () => {
+    reconciliation ??= reconcileStaleReferences(ctx).catch((error) => {
+      ctx.logger.warn(`chat-delete: stale-reference reconciliation failed: ${String(error)}`)
+      return { unarchived: [], unpinned: [] }
+    })
+    return reconciliation
+  }
+  ctx.effect(() => {
+    const timer = setTimeout(() => { void reconcile() }, 2000)
+    return () => { clearTimeout(timer) }
+  }, 'chat-delete: reconcile stale references')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -411,12 +590,14 @@ export function apply(ctx) {
         return
       }
       try {
+        await reconcile()
         const result = await deleteChat(ctx, body.sessionId)
         ctx.logger.info(
           `chat-delete: removed ${String(result.removed.length)} log director`
           + `${result.removed.length === 1 ? 'y' : 'ies'} and cleared ${String(result.targets.length)} session id(s) `
           + `for '${body.sessionId}'`
           + `${result.stopped > 0 ? `, stopping ${String(result.stopped)} running turn(s)` : ''}`
+          + `${result.hidden.length > 0 ? `, hiding ${String(result.hidden.length)} resident row(s)` : ''}`
           + `${result.alreadyGone ? ' (log was already gone)' : ''}`,
         )
         sendJson(res, 200, {
@@ -424,6 +605,7 @@ export function apply(ctx) {
           deleted: result.removed.length,
           cleared: result.targets.length,
           stopped: result.stopped,
+          hidden: result.hidden.length,
           alreadyGone: result.alreadyGone,
         })
       } catch (error) {
@@ -436,4 +618,27 @@ export function apply(ctx) {
       }
     },
   }), `chat-delete: POST ${ROUTE_PATH}`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: ARCHIVED_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res)
+        return
+      }
+      try {
+        const ids = await reportArchived(ctx)
+        if (ids === undefined) {
+          sendJson(res, 503, { code: 'chat-delete/unavailable', message: 'Session storage is not mounted in this profile.' })
+          return
+        }
+        sendJson(res, 200, { ok: true, ids })
+      } catch (error) {
+        ctx.logger.warn(`chat-delete: reporting archived chats failed: ${String(error)}`)
+        sendJson(res, 500, { code: 'chat-delete/failed', message: String(error instanceof Error ? error.message : error) })
+      }
+    },
+  }), `chat-delete: POST ${ARCHIVED_PATH}`)
 }

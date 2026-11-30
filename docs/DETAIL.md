@@ -12,7 +12,14 @@ browser half archives it first, which clears the open selection, then removes it
 
 The sidebar-foot action beside Settings opens the same confirmation for **every
 archived chat at once**, names the count, and purges them one at a time; chats
-that survive are reported by count.
+that survive are reported by count. It only offers chats that still have a
+stored transcript.
+
+Deleting a chat that DSH still has loaded while the app runs cannot unload it
+(plugins cannot release a live Session), so the row is moved behind the
+sidebar's archived filter instead of disappearing outright. Close and reopen DSH
+to clear it completely; the plugin removes the leftover archive entry at the next
+start.
 
 Deleting removes, for the chosen chat and every subagent transcript it produced:
 

@@ -41,6 +41,11 @@ filesystem fixtures (ten temporary session directories, one with a child and a g
   `alreadyGone: true`, the stale archive entry is cleared, and the cache checkpoint is still removed;
 - an **ungrouped chat** (on disk, but owned by no workspace and not archived or pinned) deletes: the log is removed,
   the courtesy archive is rolled back, no pin entry is touched, and the idempotent detach is still attempted;
+- a **resident ghost** (log gone, Session still held by the Host) is not a 404: it reports `hidden: 1` and keeps an
+  archive entry so the row is filtered out instead of appearing under Ungrouped;
+- **reconciliation** drops archive and pin entries that no longer resolve, leaves entries whose log exists or whose
+  Session is resident, and hides a visible resident ghost that still has events (a blank, unmaterialized Session is left
+  visible);
 - ordering: the courtesy archive precedes the removal `stat`; log removal precedes cache cleanup, which precedes
   bookkeeping.
 
@@ -53,12 +58,28 @@ Run against the running Desktop Host at its Web URL.
 | Probe | Expected | Observed |
 |---|---|---|
 | `POST /chat-delete/delete` with a JSON body, no browser cookie | `401` from the connection trust fence | **401** |
+| `POST /chat-delete/archived` without a browser cookie | `401` from the connection trust fence | **401** |
 | `POST /chat-delete/not-a-route` (unregistered path) | static fallback | **405** |
 | `GET /chat-delete/delete` (wrong method) | fence first, so `401` | **401** |
 
 The pair `401` / `405` is the useful signal: an unregistered POST path is answered by the fallback with 405, so a 401 on
 the real path can only come from the registered route's own admission line. It proves both registration and the fence
 order without a browser session.
+
+### 2a. Resident-ghost evidence from the field
+
+A bulk delete removed three archived chats correctly on disk, yet the sidebar showed all three again under **Ungrouped**.
+After the plugin was reloaded with the resident-ghost fix, its reconciliation pass archived exactly those three ids in
+`workspace.json`:
+
+```text
+archivedSessionIds: [session-9f7e9d53-…, session-9377caa8-…, session-65e11f59-…]
+```
+
+They are the ids whose stored logs the delete had already removed, so the only way reconciliation could find them was the
+Host's resident `Session` list — proving the roster was listing deleted sessions because the Host still held them, not
+because their logs survived. Their rows moved behind the archive filter without any further delete, and the logs,
+bookkeeping and projection checkpoints stayed deleted.
 
 ## 3. Client registration
 

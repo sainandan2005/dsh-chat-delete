@@ -25,6 +25,7 @@ argues for the upstream API that would make this plugin unnecessary.
 | **Surface** | `⋯` / right-click menu on any chat → **Delete permanently…**; a sidebar-foot action → **delete every archived chat at once** |
 | **Removes** | the session log directory, its projection-cache checkpoint, workspace membership, archive and pin entries, and all subagent transcripts of that chat |
 | **Stops first** | a turn that is still running is stopped (`agent.cancel`) and given up to 8 s to settle; only a turn that refuses to settle refuses the delete |
+| **Resident rows** | a chat whose Session the Host cannot unload is hidden behind the archive filter, then cleaned up on the next app start |
 | **Ships as** | a local DSH profile bundle (`dsh.bundle.patch` + a browser half in `dsh.client`) |
 | **Verified on** | DSH `0.2.2-rc.5`, Windows 11, Desktop profile |
 | **Not verified** | rendered dialogs and a real click — no browser automation was available (see [VERIFICATION.md](docs/VERIFICATION.md)) |
@@ -110,8 +111,9 @@ overlay layer.
 **Host half — [`index.js`](index.js).** A Cordis plugin declaring `inject: ['webServer', 'connection']`. It registers
 `POST /chat-delete/delete`, applies `connection.requestRejection()` before touching anything, validates the wire body
 (`application/json`, 16 KiB ceiling, session-id whitelist), and composes the purge from the existing services:
-`sessionPersistence`, `workspaceRegistry`, `storageDomain`, and the in-memory `agents` registry (for the `running` status
-the shipped archive admission also uses).
+`sessionPersistence`, `workspaceRegistry`, `storageDomain`, and the in-memory `sessions`/`agents` registries (for
+residency and the `running` status the shipped archive admission also uses). A second, read-only route —
+`POST /chat-delete/archived` — reports which archived ids still resolve to a stored transcript.
 
 **Browser half — [`client.js`](client.js).** A module-loader plugin that registers a row in
 `sidebar.workspaces.session.menu.item` (the documented legacy seat rendered before the built-in Archive action), an
@@ -120,7 +122,15 @@ archived-set action in `sidebar.footer.action`, two confirmation dialogs and one
 that stops a running turn and, when the chat is the one on screen, clears the selection — so the UI never keeps pointing
 at a log the Host is about to remove. The Host call itself is a document-relative `fetch`, the same carrier the shipped
 `open-in-app` plugin uses, followed by a Session-roster refresh so rows disappear without a reload. The bulk action purges
-the archived set one chat at a time through the same route, so a single failure does not abort the batch.
+the archived set one chat at a time through the same route, so a single failure does not abort the batch; it acts only on
+chats the report says still exist.
+
+**Resident rows.** The roster (`sessionQuery.listSessions`) lists every Session the Host still holds, even after its log
+is deleted, and no plugin may release one (`AgentHandle.dispose()` is the creating consumer's capability). A deleted chat
+whose Session is still resident would therefore reappear as a row — and, with its workspace membership gone, under
+**Ungrouped**. The Host keeps that chat's archive entry so the sidebar's archive filter hides the row, and a
+reconciliation pass clears those entries (and stale archive/pin entries left by an earlier process) once the Session is
+no longer resident.
 
 Why a raw route instead of a Typert Remote? A third-party bundle cannot generate the Typert schema artifacts that the
 shipped `dsh-api-*` packages compile against; a fence-guarded route is the supported pattern for plugin-owned Host
@@ -137,6 +147,7 @@ operations, and it keeps the client dependency-free.
 | Archive first | Delete directly | The `workspace/session-stop` and `workspace/session-archived` events are the shipped extension points for *stopping work* and *reclaiming resources*. Reusing them keeps the plugin from re-implementing job/schedule/worktree cleanup. |
 | Delete logs before registry rows | Registry first | A failed log removal after detaching would leave an invisible-but-present transcript; deleting first means any later failure degrades to "hidden", never "resurrected". |
 | Best-effort bookkeeping | Fail the whole delete | After the transcript is irrecoverable, a cache or membership write failure must not tell the user the delete failed. |
+| Keep a hidden archive entry for a resident chat | Detach and clear every reference | The roster lists a Session the Host still holds even without its log, so clearing bookkeeping alone made deleted chats reappear under **Ungrouped**. The archive entry is the only lever that hides a row without unloading it, and reconciliation removes it after a restart. |
 | Bulk over the archived set, one route call per chat | A batch Host route | The archived set is what the sidebar already exposes; per-chat calls reuse the same validation and partial-failure story the single delete has, with no second wire contract to keep in sync. |
 | No agent tool | `delete_chat` tool | Irreversible deletion is user authority. The Harness's plugin guidance keeps destructive, authority-bearing actions out of the model's tool set. |
 | Trust-fenced route | Unauthenticated localhost route | The fence enforces Host/Origin trust and the browser login cookie, so a local page cannot trigger deletion by CSRF. |
@@ -158,13 +169,16 @@ The contract test drives the real `deleteChat` against a fake Host context and a
 are purged and unrelated sessions are untouched; an **idle-but-loaded** Agent does not block; a **running** turn is
 cancelled and the delete proceeds once it settles; a turn that refuses to settle refuses the delete with
 `chat-delete/running` **before** any archive, stat, cache or bookkeeping call; an unknown id reports not-found with no
-disk work; an orphaned reference is repaired; and archive precedes removal, which precedes bookkeeping.
+disk work; an orphaned reference is repaired; a **resident ghost** is hidden rather than refused; reconciliation drops
+archive/pin entries that no longer resolve and leaves real chats and resident ghosts alone; and archive precedes removal,
+which precedes bookkeeping.
 
 Live checks on the running Host:
 
 | Check | Result |
 |---|---|
 | `POST /chat-delete/delete` without browser auth | **401** from the connection fence |
+| `POST /chat-delete/archived` without browser auth | **401** from the connection fence |
 | `POST /chat-delete/<unknown>` (no such route) | **405** from the static fallback |
 | Client slot `sidebar.workspaces.session.menu.item` | occupant `chat-delete.menu`, active |
 | Client slot `sidebar.footer.action` | occupant `chat-delete.bulk`, active |
@@ -183,6 +197,10 @@ only come from the registered route's own first line. Full commands, environment
   waits up to 8 s for it to settle. A turn that outlives that window keeps its log writer live — the refusal says which
   chat is still working, and retrying after Stop succeeds. A chat that is merely loaded (switched away from, not
   generating) is deleted without ceremony.
+- **A deleted chat can stay resident until DSH restarts.** The Host cannot unload a Session from a plugin, and its roster
+  keeps listing resident Sessions, so the delete hides that row behind the archive filter instead of removing it outright.
+  Close and reopen DSH to clear it completely; the plugin's reconciliation pass also removes the leftover archive entry
+  then.
 - **A chat whose log is already gone can still be repaired.** Deleting it again clears the stale archive, pin and
   workspace entries and the leftover projection checkpoint instead of answering "not found" — the cleanup is
   idempotent, so a half-finished earlier attempt never leaves a row that can't be removed.

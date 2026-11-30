@@ -38,6 +38,7 @@ window.__ModuleLoader__.load({
 
     const NS = 'chatDelete';
     const ROUTE = 'chat-delete/delete';
+    const ARCHIVED_ROUTE = 'chat-delete/archived';
 
     const EN = {
       'menu.delete': 'Delete permanently…',
@@ -217,12 +218,27 @@ window.__ModuleLoader__.load({
     /**
      * The sidebar-foot action: purge every archived chat. Renders nothing while
      * the archived set is empty, so it never advertises a no-op.
+     *
+     * Two filters keep it honest: the Host's report of which archived ids still
+     * have a transcript (a resident ghost's archive entry only hides a row the
+     * Host cannot unload), and this page's own record of chats it deleted but
+     * could not unload.
      */
-    function BulkFooterAction({ wide, useWorkspaces, requestBulkPurge, t }) {
+    function BulkFooterAction({
+      wide, useWorkspaces, useGhosted, useArchivedLive, refreshArchivedLive, requestBulkPurge, t,
+    }) {
       const archivedIds = useWorkspaces((snapshot) => snapshot.archivedSessionIds ?? []);
-      if (archivedIds.length === 0) return null;
-      const title = t('bulk.title', { count: archivedIds.length });
-      const onSelect = () => { requestBulkPurge(archivedIds); };
+      const ghosted = useGhosted((value) => value);
+      const known = useArchivedLive((value) => value);
+      const archivedKey = archivedIds.join(',');
+      React.useEffect(() => {
+        void refreshArchivedLive();
+      }, [archivedKey, refreshArchivedLive]);
+      if (known === null) return null;
+      const liveArchived = archivedIds.filter((sessionId) => known.has(sessionId) && !ghosted.has(sessionId));
+      if (liveArchived.length === 0) return null;
+      const title = t('bulk.title', { count: liveArchived.length });
+      const onSelect = () => { requestBulkPurge(liveArchived); };
       if (!wide) {
         return h('button', {
           type: 'button',
@@ -300,7 +316,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Renders the pending bulk request, or nothing. */
-    function BulkDialog({ useBulkRequest, purgeOne, refreshSessions, showNotice, dismissBulk, t }) {
+    function BulkDialog({ useBulkRequest, purgeOne, refreshSessions, showNotice, markHidden, dismissBulk, t }) {
       const request = useBulkRequest((value) => value);
       if (request === null) return null;
       return h(BulkForm, {
@@ -309,6 +325,7 @@ window.__ModuleLoader__.load({
         purgeOne,
         refreshSessions,
         showNotice,
+        markHidden,
         onSettled: dismissBulk,
         t,
       });
@@ -318,7 +335,7 @@ window.__ModuleLoader__.load({
      * One bulk request's dialog. The purge runs one id at a time through the
      * same Host route, so a single locked log does not abort the batch.
      */
-    function BulkForm({ request, purgeOne, refreshSessions, showNotice, onSettled, t }) {
+    function BulkForm({ request, purgeOne, refreshSessions, showNotice, markHidden, onSettled, t }) {
       const total = request.sessionIds.length;
       const [busy, setBusy] = React.useState(false);
       const [done, setDone] = React.useState(0);
@@ -332,7 +349,8 @@ window.__ModuleLoader__.load({
         for (let index = 0; index < request.sessionIds.length; index += 1) {
           const sessionId = request.sessionIds[index];
           try {
-            await purgeOne(sessionId);
+            const payload = await purgeOne(sessionId);
+            if (payload !== null && payload.hidden > 0) markHidden(sessionId);
           } catch (reason) {
             failures.push({
               id: sessionId,
@@ -346,6 +364,7 @@ window.__ModuleLoader__.load({
         } catch {
           // The deletes already landed; a refresh failure only delays the rows.
         }
+        void refreshArchivedLive();
         const deleted = total - failures.length;
         showNotice({
           message: failures.length === 0
@@ -420,6 +439,13 @@ window.__ModuleLoader__.load({
         const deleteRequest = createStore(null);
         const bulkRequest = createStore(null);
         const deleteNotice = createStore(null);
+        // Chats this app session deleted whose Session the Host could not unload:
+        // the Host keeps their archive entry only to hide the row, so the bulk
+        // action must not count them as still-archived work.
+        const ghosted = createStore(new Set());
+        // The Host's report of archived ids that still have a transcript, so the
+        // bulk action never offers a chat the delete would only mark hidden.
+        const archivedLive = createStore(null);
         // Resolved per call, not at apply time: a service that mounts later
         // must still be found, and a missing one only degrades the extras.
         const sessions = () => ctx.get('sessions');
@@ -440,6 +466,11 @@ window.__ModuleLoader__.load({
         const dismissDelete = () => { deleteRequest.set(null); };
         const dismissBulk = () => { bulkRequest.set(null); };
         const clearDeleteNotice = () => { deleteNotice.set(null); };
+        const markHidden = (sessionId) => {
+          const current = ghosted.getSnapshot();
+          if (current.has(sessionId)) return;
+          ghosted.set(new Set([...current, sessionId]));
+        };
 
         /** One delete request; the object it rejects with carries the Host code. */
         const purgeOne = async (sessionId) => {
@@ -468,6 +499,23 @@ window.__ModuleLoader__.load({
 
         const refreshSessions = () => sessions()?.refresh();
 
+        /** Re-read which archived chats still exist; the footer hides until known. */
+        const refreshArchivedLive = async () => {
+          try {
+            const response = await fetch(ARCHIVED_ROUTE, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: '{}',
+            });
+            const payload = await response.json().catch(() => null);
+            if (!response.ok || payload === null || payload.ok !== true || !Array.isArray(payload.ids)) return;
+            archivedLive.set(new Set(payload.ids));
+          } catch {
+            // The footer stays hidden; the single-chat delete is unaffected.
+          }
+        };
+        void refreshArchivedLive();
+
         const performDelete = async (sessionId, title) => {
           // Archive first so the UI stops showing a conversation whose log is
           // about to disappear. The Host delete is authoritative, so a refusal
@@ -477,12 +525,14 @@ window.__ModuleLoader__.load({
           } catch {
             // The row may already be archived or unknown; the delete reports it.
           }
-          await purgeOne(sessionId);
+          const payload = await purgeOne(sessionId);
+          if (payload !== null && payload.hidden > 0) markHidden(sessionId);
           try {
             await refreshSessions();
           } catch {
             // The delete already succeeded; a refresh failure only delays the row.
           }
+          void refreshArchivedLive();
           deleteNotice.set({ message: t('toast.deleted', { title }) });
         };
 
@@ -527,7 +577,11 @@ window.__ModuleLoader__.load({
             id: 'chat-delete.bulk',
             order: 900,
             locale: NS,
-            inject: () => ({ requestBulkPurge }),
+            inject: () => ({
+              hooks: { ghosted, archivedLive },
+              requestBulkPurge,
+              refreshArchivedLive,
+            }),
           }, BulkFooterAction));
           ctx.slots.inject('shell.overlay', () => ctx.slots.register({
             name: 'shell.overlay',
@@ -538,6 +592,7 @@ window.__ModuleLoader__.load({
               purgeOne,
               refreshSessions,
               showNotice,
+              markHidden,
               dismissBulk,
             }),
           }, BulkDialog));

@@ -20,6 +20,10 @@ registry path, one invalidation, one event.
 - `@deepseek-ai/dsh-workspace`, `src/types.ts`: *"`detachSession` … Never touches the session's own stored log."*
 - `@deepseek-ai/dsh-api-session-controller`: the roster is a Host read (`list`); it has no removal notification, so a
   plugin that deletes a log must also force the client to re-list.
+- `@deepseek-ai/dsh-session-query`, `src/corpus.ts`: the roster's corpus is `persistence.list()` ∪ **`ctx.sessions.list()`**,
+  so a Session the Host still holds stays listed even after its log is deleted. `AgentHandle.dispose()` belongs to the
+  creating consumer and `ctx.agents.get()` returns a bare `Agent`, so no plugin can release one. A removal contract that
+  does not also define what happens to a resident Session leaves deletion half-done.
 - A community handbook already advises treating permanent deletion as an offline storage migration, because plugin-side
   log mutation crosses contracts the seam is supposed to hold.
 

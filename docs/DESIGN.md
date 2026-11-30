@@ -127,11 +127,19 @@ waits up to 8 s and then refuses (`chat-delete/running`) rather than racing the 
 opened with `FILE_SHARE_DELETE`, and on both platforms the claim is a kernel semaphore rather than a file lock, so a
 removal *can* succeed under a writer — this bundle simply declines to rely on that when the turn itself did not settle.
 
-A second-order consequence: after a successful delete the Host may still hold the in-memory `Session` object for a
-deleted path. DSH exposes no way to release it (that is part of the upstream proposal), so the object lingers until the
-app restarts. It is unreachable — the client archived the chat first, clearing the selection, and the roster no longer
-lists the id — and appends to a removed file cannot resurrect the directory, which is why the stop-and-settle gate
-matters more than object release.
+A second-order consequence is the interesting one: after a successful delete the Host may still hold the in-memory
+`Session` object for a deleted path, and **nothing lets a plugin release it**. `AgentHandle.dispose()` belongs to the
+consumer that created the Agent, while `ctx.agents.get()` hands out a bare `Agent` with no teardown. The roster is built
+from `sessionQuery.listSessions()`, whose corpus is `persistence.list()` ∪ `ctx.sessions.list()` (`dsh-session-query`,
+`src/corpus.ts`) — the second half lists resident Sessions **even when their stored log is gone**. Clearing the archive
+entry and workspace membership therefore left a deleted chat as a live row with no account, which the sidebar rendered
+under **Ungrouped**; this was reported against `dsh-chat-delete` as "they were unarchived and placed in ungrouped".
+
+The fix keeps the archive entry for exactly those ids. The shipped sidebar hides archived rows, so the row disappears
+immediately even though the Session is still resident; the queue of invisible rows is bounded (only chats deleted in this
+process), and the reconciliation pass clears the entries once the process no longer holds the Session. Two consequences
+are documented for users: such a chat is *hidden, not unloaded*, until DSH restarts, and the read-only
+`/chat-delete/archived` route exists so the bulk surface can tell a real archived chat from one of these markers.
 
 ---
 
@@ -160,7 +168,8 @@ that could call it would let a prompt-injected conversation delete history.
 |---|---|---|
 | Running turn that ignores the stop | `409 chat-delete/running`, nothing touched | Stop it yourself, retry |
 | Unknown or already-deleted id | `404 chat-delete/not-found` | — |
-| Log already gone, id still referenced | `200`, references and cache checkpoint cleared | None needed — this is the repair path |
+| Log gone, Session resident (ghost of a delete) | `200` with `hidden: 1`; the row is moved behind the archive filter | None — a restart drops the Session and reconciliation clears the entry |
+| Log gone, id still referenced | `200`, references and cache checkpoint cleared | None needed — this is the repair path |
 | A duplicate delete request for one chat | one `200` and one `404` (or two repairs) | Harmless: the purge is idempotent |
 | Log locked by another process | `409 chat-delete/locked`, nothing further removed | Close the other process, retry |
 | `rm` fails for another reason | `500 chat-delete/remove-failed`; earlier targets may be gone, later ones untouched | Retry after resolving the cause |
@@ -186,6 +195,8 @@ that could call it would let a prompt-injected conversation delete history.
 | D9 | No agent tool | `delete_chat` tool | Destructive, irreversible, user-authority only. |
 | D10 | MIT, no dependencies | Bundled client build | Plain module-loader factory keeps the browser half auditable in one file. |
 | D11 | Archive through the client's own flow first | POST only | `uiWorkspace.archiveSession` stops work and clears the open selection, so the UI never keeps showing a conversation whose log is being removed. |
+| D12 | Keep a hidden archive entry for a resident chat | Clear every reference | The roster lists resident Sessions even without their log (§4), so clearing bookkeeping makes the row reappear under Ungrouped. Hiding is the only lever a plugin has; reconciliation removes the entry after a restart. |
+| D13 | Read-only `/chat-delete/archived` route | Client infers from the archive set | The bulk surface must not offer a chat whose delete would only re-hide a row; only the Host can tell which archive entries still resolve to a transcript. |
 
 ---
 
