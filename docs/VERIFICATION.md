@@ -128,20 +128,27 @@ Registration proves the browser module loaded and applied. It does not prove the
 `install_bundle` returned `application: applied`; the profile lists the bundle as `@local/chat-delete` `1.1.0`,
 `availability: profile`, one row `chat-delete` → `include:chat-delete`, enabled.
 
-## 5. Not verified
+## 5. What was verified by hand
 
-- **Rendered UI and a real click.** No browser automation was available in the build environment. The dialogs' copy,
-  spacing and focus handling, the menu row's appearance, and the foot action's wide/rail rendering are unverified
-  against the shipped chrome.
-- **A real end-to-end delete of a chat through the browser.** The destructive path is covered by the contract test and
-  the route by the fence probes; the two have not been exercised together through a real session cookie.
+The operator exercised the installed bundle in the Desktop Web GUI after the 1.1.0 reload: the Session-menu row, the
+archive flow, the sidebar-foot bulk action, both confirmation dialogs, and the immediate disappearance of the deleted
+rows — including deleting the chat that was open at the time. That is a manual pass on one machine, not automation; the
+list below is what the repository still cannot claim.
+
+## 6. Not verified
+
+- **Automated rendering tests.** No browser automation was available in the build environment. The dialogs' copy,
+  spacing and focus handling, the menu row's appearance, and the foot action's wide/rail rendering are covered only by
+  the manual pass in §5.
+- **An end-to-end delete driven by a test.** The destructive path is covered by the contract test and the route by the
+  fence probes; the two are not exercised together through a real session cookie by any automated test.
 - **macOS / Linux.** The Windows-specific behaviour discussed in `DESIGN.md` is reported by prior art and by the
   backend's own README; no non-Windows run was performed.
 - **A controlled cold-start test.** The Host half was reloaded through the plugin manager's bundle toggle and the fence
   probes re-run. The Desktop app has since been restarted by the operator: the resident ghosts disappeared and their
   archive entries were pruned, which exercises the cold-load path in the field but not as a repeatable test.
 
-## 6. How to reproduce end to end
+## 7. How to reproduce end to end
 
 1. Create a throwaway chat, send one message, then **archive** it.
 2. Right-click its row → **Delete permanently…** → confirm.

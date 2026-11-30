@@ -28,7 +28,7 @@ argues for the upstream API that would make this plugin unnecessary.
 | **Resident rows** | a chat whose Session the Host cannot unload is dropped from every open window at once and kept behind the archive filter, then cleaned up on the next app start |
 | **Ships as** | a local DSH profile bundle (`dsh.bundle.patch` + a browser half in `dsh.client`) |
 | **Verified on** | DSH `0.2.2-rc.5`, Windows 11, Desktop profile |
-| **Not verified** | rendered dialogs and a real click — no browser automation was available (see [VERIFICATION.md](docs/VERIFICATION.md)) |
+| **Not verified** | an automated rendering test or a non-Windows run; the UI itself was exercised by hand on the author's Desktop (see [VERIFICATION.md](docs/VERIFICATION.md)) |
 
 ---
 
@@ -218,8 +218,9 @@ only come from the registered route's own first line. Full commands, environment
 - **Bulk delete covers the archived set, not arbitrary selection.** The shipped sidebar exposes single-session and
   archived-set seats to plugins; multi-select would require replacing the workspace browser rather than extending it.
   The foot action purges the archived set one chat at a time and reports any that survive.
-- **UI verification is incomplete.** The slot registrations and Host route were verified live; the rendered dialogs and
-  a real click were not, because no browser automation was available in the build environment.
+- **UI verification is manual, not automated.** The slot registrations and Host routes were verified live, and the
+  author exercised the menu row, both dialogs, the bulk action and the open-chat delete by hand on Windows Desktop.
+  There is no automated rendering test, and no non-Windows run.
 
 ---
 
