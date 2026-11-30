@@ -26,7 +26,7 @@ chat-delete contract test: PASS
 ```
 
 The test imports the real `deleteChat` from `index.js` and drives it against a fake Host context built from real
-filesystem fixtures (four temporary session directories, one of them with a child and a grandchild). It asserts:
+filesystem fixtures (five temporary session directories, one of them with a child and a grandchild). It asserts:
 
 - the target **and its subagent descendants** are removed; an unrelated session's directory is untouched;
 - the projection-cache delete receives exactly the purged ids;
@@ -36,7 +36,10 @@ filesystem fixtures (four temporary session directories, one of them with a chil
 - an unknown id reports `chat-delete/not-found` without touching disk;
 - an **orphaned reference** (log already gone, id still archived) is repaired: the call succeeds with
   `alreadyGone: true`, the stale archive entry is cleared, and the cache checkpoint is still removed;
-- ordering: archive before the removal `stat`s, removal before bookkeeping.
+- an **ungrouped chat** (on disk, but owned by no workspace and not archived or pinned) deletes: the log is removed,
+  the courtesy archive is rolled back, no pin entry is touched, and the idempotent detach is still attempted;
+- ordering: the courtesy archive precedes the removal `stat`; log removal precedes cache cleanup, which precedes
+  bookkeeping.
 
 Run it: `node test/delete-contract.test.mjs` (Node 24, no dependencies).
 
@@ -68,7 +71,7 @@ Registration proves the browser module loaded and applied. It does not prove the
 
 ## 4. Installation
 
-`install_bundle` returned `application: applied`; the profile lists the bundle as `@local/chat-delete` `1.0.0`,
+`install_bundle` returned `application: applied`; the profile lists the bundle as `@local/chat-delete` `1.0.1`,
 `availability: profile`, one row `chat-delete` → `include:chat-delete`, enabled.
 
 ## 5. Not verified

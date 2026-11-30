@@ -298,7 +298,9 @@ async function deleteChat(ctx, sessionId) {
 export { deleteChat }
 
 /** Register the delete route behind the connection trust fence. */
-export function apply(ctx) {  const rejected = (req, res) => {
+export function apply(ctx) {
+  /** Answer an untrusted cross-site request; true when the request was rejected. */
+  const rejected = (req, res) => {
     const rejection = ctx.connection.requestRejection(req)
     if (rejection === undefined) return false
     res.statusCode = rejection

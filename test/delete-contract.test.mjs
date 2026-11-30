@@ -19,10 +19,15 @@ const target = makeSession('session-target', undefined)
 const child = makeSession('session-child', 'session-target')
 const grandchild = makeSession('session-grandchild', 'session-child')
 const unrelated = makeSession('session-other', undefined)
+// A chat whose project no longer belongs to any workspace: the sidebar shows it,
+// the registry does not account for it. This is the "ungrouped chat" shape.
+const ungrouped = makeSession('session-ungrouped', undefined)
+
+const fixtures = [target, child, grandchild, unrelated, ungrouped]
 
 function fakeContext({ live = [], archived = [], pinned = [], workspaces = [] } = {}) {
-  const headers = [target, child, grandchild, unrelated].map(entry => entry.header)
-  const byId = new Map([target, child, grandchild, unrelated].map(entry => [entry.header.id, entry]))
+  const headers = fixtures.map(entry => entry.header)
+  const byId = new Map(fixtures.map(entry => [entry.header.id, entry]))
   const state = { archived: [...archived], pinned: [...pinned] }
   const ctx = {
     logger: { info: () => {}, warn: (message) => calls.push(['warn', message]) },
@@ -102,9 +107,9 @@ function fakeContext({ live = [], archived = [], pinned = [], workspaces = [] } 
     ['session-child', 'session-grandchild', 'session-target'])
   assert.equal(state.archived.includes('session-target'), false, 'archive entry cleared')
   const order = calls.map(call => call[0])
-  assert.ok(order.indexOf('archive') < order.lastIndexOf('stat'), 'archive precedes the removal stats')
-  assert.ok(order.indexOf('archive') < order.indexOf('cache'), 'archive precedes cache cleanup')
-  assert.ok(order.lastIndexOf('stat') < order.indexOf('detach'), 'log removal precedes bookkeeping')
+  assert.equal(order.includes('archive'), false, 'an already-archived chat is not archived again')
+  assert.ok(order.indexOf('stat') < order.indexOf('cache'), 'log removal precedes cache cleanup')
+  assert.ok(order.indexOf('cache') < order.indexOf('detach'), 'cache cleanup precedes bookkeeping')
 }
 
 // 2. A live Agent refuses before any write or removal.
@@ -150,6 +155,58 @@ function fakeContext({ live = [], archived = [], pinned = [], workspaces = [] } 
     'cache cleanup still runs for a missing log')
   assert.ok(calls.some(call => call[0] === 'detach' && call[1] === 'session-ghost'),
     'bookkeeping still detaches a missing log')
+}
+
+// 5. An ungrouped chat — visible in the sidebar but not accounted for by any
+//    workspace — is deleted: the log goes, the courtesy archive is rolled back,
+//    and the idempotent detach is still attempted for every workspace.
+{
+  calls.length = 0
+  const workspace = {
+    id: 'ws-1',
+    sessionIds: ['session-other'],
+    async detachSession(id) { calls.push(['detach', id]) },
+  }
+  const { ctx } = fakeContext({ workspaces: [workspace] })
+  const result = await deleteChat(ctx, 'session-ungrouped')
+
+  assert.equal(result.alreadyGone, false, 'the log existed, so this is not a repair')
+  assert.deepEqual(result.targets, ['session-ungrouped'])
+  assert.equal(existsSync(ungrouped.directory), false, 'the ungrouped log is removed')
+  assert.equal(existsSync(unrelated.directory), true, 'an unrelated chat is untouched')
+  assert.deepEqual(calls.filter(call => call[0] === 'unarchive').map(call => call[1]), ['session-ungrouped'],
+    'the courtesy archive entry is cleared again after the log is gone')
+  assert.deepEqual(calls.filter(call => call[0] === 'unpin'), [],
+    'an ungrouped chat was never pinned')
+  assert.deepEqual(calls.filter(call => call[0] === 'archive').map(call => call[1]), ['session-ungrouped'],
+    'the courtesy archive still stops activity before removal')
+  assert.deepEqual(calls.filter(call => call[0] === 'cache').map(call => call[1]), ['session-ungrouped'])
+  assert.ok(calls.some(call => call[0] === 'detach' && call[1] === 'session-ungrouped'),
+    'detach is attempted so a stale workspace entry is pruned')
+}
+
+// 6. Phase order for a chat that still has to be archived: archive first (so
+//    providers schedule their follow-ups while the log is readable), then log
+//    removal, then cache cleanup, then bookkeeping.
+{
+  calls.length = 0
+  const workspace = {
+    id: 'ws-1',
+    sessionIds: ['session-other'],
+    async detachSession(id) { calls.push(['detach', id]) },
+  }
+  const { ctx, state } = fakeContext({ workspaces: [workspace] })
+  const result = await deleteChat(ctx, 'session-other')
+
+  assert.deepEqual(result.targets, ['session-other'])
+  assert.equal(existsSync(unrelated.directory), false)
+  const order = calls.map(call => call[0])
+  assert.ok(order.indexOf('archive') >= 0, 'a chat that is not archived yet is archived first')
+  assert.ok(order.indexOf('archive') < order.lastIndexOf('stat'),
+    'the archive call precedes the removal stat (the first stat is the initial snapshot)')
+  assert.ok(order.indexOf('stat') < order.indexOf('cache'), 'log removal precedes cache cleanup')
+  assert.ok(order.indexOf('cache') < order.indexOf('detach'), 'cache cleanup precedes bookkeeping')
+  assert.equal(state.archived.includes('session-other'), false, 'the courtesy archive entry is cleared')
 }
 
 rmSync(root, { recursive: true, force: true })

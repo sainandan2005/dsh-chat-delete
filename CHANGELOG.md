@@ -9,7 +9,8 @@
 - An unreadable Session artifact reports `500 chat-delete/unreadable` naming the id.
 - The success payload distinguishes `deleted` (log directories removed) from `cleared` (session ids forgotten) and
   reports `alreadyGone`.
-- Contract test covers the orphaned-reference repair path.
+- Contract test covers the orphaned-reference repair path, an **ungrouped chat** (on disk but owned by no workspace) and
+  the phase order of a chat that still has to be archived before its log is removed.
 
 ## 1.0.0
 
