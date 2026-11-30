@@ -129,6 +129,24 @@ function deletionTargets(rootId, headers) {
 }
 
 /**
+ * The durable registry references to one Session, as this service exposes them.
+ * Membership is read through the entity projection, which filters Sessions
+ * without a readable header; bookkeeping therefore detaches unconditionally
+ * rather than trusting this list alone.
+ * @param {object|undefined} registry - the workspace registry, when mounted.
+ * @param {string} sessionId - the Session being deleted.
+ * @returns whether the id is archived or pinned, and which workspaces project it.
+ */
+function registryReferences(registry, sessionId) {
+  if (registry === undefined) return { archived: false, pinned: false, workspaces: [] }
+  return {
+    archived: registry.archivedSessionIds.includes(sessionId),
+    pinned: registry.pinnedSessionIds.includes(sessionId),
+    workspaces: registry.list().filter(workspace => workspace.sessionIds.includes(sessionId)),
+  }
+}
+
+/**
  * Permanently delete one stored Session and its subagent transcripts.
  *
  * Phases, in order:
@@ -139,20 +157,32 @@ function deletionTargets(rootId, headers) {
  * 4. Delete the derived projection-cache records.
  * 5. Clear workspace membership, the archive set, and the pin set.
  *
+ * The operation is idempotent from the bookkeeping side: when the stored log is
+ * already gone (deleted out of band, or by an earlier attempt that failed after
+ * removal) but the id is still archived, pinned, or accounted, phases 4–5 still
+ * run. That is how a stuck row is repaired instead of answered with 404.
+ *
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
  * @param {string} sessionId - the chat to delete.
- * @returns the removed directories and every purged Session id.
+ * @returns the removed directories, every purged Session id, and whether the log
+ *   was already absent.
  */
 async function deleteChat(ctx, sessionId) {
   const persistence = ctx.get('sessionPersistence')
   if (persistence === undefined) {
     throw new DeleteError(503, 'chat-delete/unavailable', 'Session storage is not mounted in this profile.')
   }
-  const target = await persistence.stat(sessionId)
-  if (target === undefined) {
+  const registry = ctx.get('workspaceRegistry')
+  const references = registryReferences(registry, sessionId)
+  const snapshot = await persistence.stat(sessionId)
+
+  if (snapshot === undefined
+    && !references.archived
+    && !references.pinned
+    && references.workspaces.length === 0) {
     throw new DeleteError(404, 'chat-delete/not-found', `Session '${sessionId}' does not exist.`)
   }
-  if (isLive(ctx, sessionId)) {
+  if (snapshot !== undefined && isLive(ctx, sessionId)) {
     throw new DeleteError(
       409,
       'chat-delete/active',
@@ -160,8 +190,9 @@ async function deleteChat(ctx, sessionId) {
     )
   }
 
-  const snapshots = await persistence.list()
-  const targets = deletionTargets(sessionId, snapshots.map(snapshot => snapshot.header))
+  const targets = snapshot === undefined
+    ? [sessionId]
+    : deletionTargets(sessionId, (await persistence.list()).map(entry => entry.header))
   for (const id of targets) {
     if (id !== sessionId && isLive(ctx, id)) {
       throw new DeleteError(
@@ -172,8 +203,7 @@ async function deleteChat(ctx, sessionId) {
     }
   }
 
-  const registry = ctx.get('workspaceRegistry')
-  if (registry !== undefined && !registry.archivedSessionIds.includes(sessionId)) {
+  if (snapshot !== undefined && !references.archived && registry !== undefined) {
     // Stops running work and schedules archive follow-ups (jobs, schedules,
     // worktrees) while the log is still readable. Archive is a courtesy to the
     // shipped providers: the chat is not live, so a refusal here must not
@@ -187,8 +217,13 @@ async function deleteChat(ctx, sessionId) {
 
   const removed = []
   for (const id of targets) {
-    const snapshot = await persistence.stat(id)
-    const path = snapshot?.location?.path
+    let entry
+    try {
+      entry = await persistence.stat(id)
+    } catch (error) {
+      throw new DeleteError(500, 'chat-delete/unreadable', `Session '${id}' could not be inspected: ${String(error)}`)
+    }
+    const path = entry?.location?.path
     if (path === undefined) continue
     const directory = dirname(path)
     // The backend owns this location; refuse anything that is not a real
@@ -196,7 +231,19 @@ async function deleteChat(ctx, sessionId) {
     if (!isAbsolute(directory) || parse(directory).root === directory) {
       throw new DeleteError(500, 'chat-delete/unsafe-path', `Refusing to remove '${directory}'.`)
     }
-    await rm(directory, { recursive: true, force: true })
+    try {
+      await rm(directory, { recursive: true, force: true })
+    } catch (error) {
+      const code = error !== null && typeof error === 'object' && 'code' in error ? error.code : undefined
+      if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+        throw new DeleteError(
+          409,
+          'chat-delete/locked',
+          `The log for '${id}' is locked by another process. Close the chat (or any other DSH window using it), then retry.`,
+        )
+      }
+      throw new DeleteError(500, 'chat-delete/remove-failed', `Removing '${directory}' failed: ${String(error)}`)
+    }
     removed.push(directory)
   }
 
@@ -244,7 +291,7 @@ async function deleteChat(ctx, sessionId) {
     }
   }
 
-  return { removed, targets }
+  return { removed, targets, alreadyGone: snapshot === undefined }
 }
 
 // Exported for the bundle's own contract test; the Loader ignores extra names.
@@ -292,10 +339,16 @@ export function apply(ctx) {  const rejected = (req, res) => {
       try {
         const result = await deleteChat(ctx, body.sessionId)
         ctx.logger.info(
-          `chat-delete: removed ${String(result.targets.length)} session(s) for '${body.sessionId}' `
-          + `(${String(result.removed.length)} log director${result.removed.length === 1 ? 'y' : 'ies'})`,
+          `chat-delete: removed ${String(result.removed.length)} log director`
+          + `${result.removed.length === 1 ? 'y' : 'ies'} and cleared ${String(result.targets.length)} session id(s) `
+          + `for '${body.sessionId}'${result.alreadyGone ? ' (log was already gone)' : ''}`,
         )
-        sendJson(res, 200, { ok: true, deleted: result.targets.length })
+        sendJson(res, 200, {
+          ok: true,
+          deleted: result.removed.length,
+          cleared: result.targets.length,
+          alreadyGone: result.alreadyGone,
+        })
       } catch (error) {
         if (error instanceof DeleteError) {
           sendJson(res, error.status, { code: error.code, message: error.message })

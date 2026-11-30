@@ -1,6 +1,6 @@
 {
   "name": "@local/chat-delete",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Permanent chat deletion for DeepSeek Harness: a profile bundle that removes a stored session's log, projection checkpoint, and workspace bookkeeping instead of only archiving it.",
@@ -42,7 +42,8 @@
     "test",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "dsh": {
     "bundle": {

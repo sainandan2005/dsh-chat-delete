@@ -34,6 +34,8 @@ filesystem fixtures (four temporary session directories, one of them with a chil
 - a **live** session is refused with `chat-delete/active` and **no** archive, `stat`, cache or bookkeeping call
   happens (the refusal precedes the destructive work);
 - an unknown id reports `chat-delete/not-found` without touching disk;
+- an **orphaned reference** (log already gone, id still archived) is repaired: the call succeeds with
+  `alreadyGone: true`, the stale archive entry is cleared, and the cache checkpoint is still removed;
 - ordering: archive before the removal `stat`s, removal before bookkeeping.
 
 Run it: `node test/delete-contract.test.mjs` (Node 24, no dependencies).

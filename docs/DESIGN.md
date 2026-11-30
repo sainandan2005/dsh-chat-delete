@@ -146,7 +146,9 @@ that could call it would let a prompt-injected conversation delete history.
 |---|---|---|
 | Session still open / running | `409 chat-delete/active`, nothing touched | Switch chats, retry |
 | Unknown or already-deleted id | `404 chat-delete/not-found` | — |
-| `rm` fails (permissions, unexpected lock) | `500`; earlier targets may be gone, later ones untouched | Retry after unlocking |
+| Log already gone, id still referenced | `200`, references and cache checkpoint cleared | None needed — this is the repair path |
+| Log locked by another process | `409 chat-delete/locked`, nothing further removed | Close the other window/process, retry |
+| `rm` fails for another reason | `500 chat-delete/remove-failed`; earlier targets may be gone, later ones untouched | Retry after resolving the cause |
 | Archive refused before purge | logged; purge continues | Provider reconciles on its own |
 | Projection-cache delete fails | logged; delete still reports success | Stale record is invisible and costs one tail replay |
 | `detachSession` / `unarchive` fails | logged; delete still reports success | Id is invisible (header gone) and pruned on the next mutation |

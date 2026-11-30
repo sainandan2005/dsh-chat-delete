@@ -131,5 +131,26 @@ function fakeContext({ live = [], archived = [], pinned = [], workspaces = [] } 
   })
 }
 
+// 4. An orphaned reference is repaired: the log is already gone, but the id is
+//    still archived, so the delete clears the durable references instead of
+//    answering 404 and leaving the chat stuck forever.
+{
+  calls.length = 0
+  const workspace = {
+    id: 'ws-1',
+    sessionIds: ['session-target', 'session-other'],
+    async detachSession(id) { calls.push(['detach', id]) },
+  }
+  const { ctx, state } = fakeContext({ archived: ['session-ghost'], workspaces: [workspace] })
+  const result = await deleteChat(ctx, 'session-ghost')
+  assert.equal(result.alreadyGone, true)
+  assert.deepEqual(result.targets, ['session-ghost'])
+  assert.equal(state.archived.includes('session-ghost'), false, 'stale archive entry cleared')
+  assert.deepEqual(calls.filter(call => call[0] === 'cache').map(call => call[1]), ['session-ghost'],
+    'cache cleanup still runs for a missing log')
+  assert.ok(calls.some(call => call[0] === 'detach' && call[1] === 'session-ghost'),
+    'bookkeeping still detaches a missing log')
+}
+
 rmSync(root, { recursive: true, force: true })
 console.log('chat-delete contract test: PASS')

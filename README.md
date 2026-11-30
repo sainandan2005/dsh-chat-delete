@@ -168,6 +168,9 @@ only come from the registered route's own first line. Full commands, environment
   write lock is a kernel semaphore rather than a file lock, so removal while open is *possible* — the shipped
   session-cleaner plugin does exactly that. This bundle keeps the stricter rule because it cannot release the Host's
   in-memory `Session` object afterwards (DSH exposes no interface for that).
+- **A chat whose log is already gone can still be repaired.** Deleting it again clears the stale archive, pin and
+  workspace entries and the leftover projection checkpoint instead of answering "not found" — the cleanup is
+  idempotent, so a half-finished earlier attempt never leaves a row that can't be removed.
 - **Attachments are not removed.** Image and file blobs are content-addressed and shared between chats and forks;
   deleting them with one chat could corrupt another. Prior art with reference counting covers this.
 - **Worktree reclamation is a follow-up, not a transaction.** If the archive follow-up loses its race with log removal,
