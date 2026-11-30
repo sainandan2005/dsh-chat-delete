@@ -1,0 +1,309 @@
+/**
+ * Chat deletion (Host half): a permanent-delete operation for stored Sessions.
+ *
+ * The shipped Harness archives chats but never removes their logs, so this
+ * bundle adds one authenticated Host route that purges a Session's stored log
+ * directory, its derived projection checkpoint, and its workspace bookkeeping
+ * (membership, archive set, pin set). A Session still attached to a live Agent
+ * is refused: its write handle is open, so the log cannot be removed safely.
+ *
+ * Order matters. The Session is archived first with `stopActivity` so the
+ * shipped providers stop running work and schedule their archive follow-ups
+ * (background jobs, schedules, worktrees) before anything on disk disappears.
+ * Only then are the log directories removed, the projection cache row deleted,
+ * and the registry bookkeeping cleared. Deleting the log first would also hide
+ * the row — the workspace projection filters Sessions whose header is gone —
+ * so a partial failure still converges on "the chat is gone".
+ */
+
+import { rm } from 'node:fs/promises'
+import { dirname, isAbsolute, parse } from 'node:path'
+
+export const name = 'chat-delete'
+
+/** The web-server route carrier and the connection trust fence. */
+export const inject = ['webServer', 'connection']
+
+/** Absolute route path; the browser addresses the document-relative form. */
+const ROUTE_PATH = '/chat-delete/delete'
+
+/** Delete requests are tiny JSON objects; anything larger is hostile. */
+const MAX_BODY_BYTES = 16 * 1024
+
+/** Stored Session ids are path segments already; accept only that shape. */
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
+
+/** A descendant walk cannot be unbounded. */
+const MAX_TARGETS = 500
+
+/** A refusal the client can explain, with the HTTP status that carries it. */
+class DeleteError extends Error {
+  /**
+   * @param {number} status - HTTP status for the response.
+   * @param {string} code - machine-readable reason the client maps to copy.
+   * @param {string} message - diagnostic text.
+   */
+  constructor(status, code, message) {
+    super(message)
+    this.name = 'DeleteError'
+    this.status = status
+    this.code = code
+  }
+}
+
+/** JSON response (no-store: deletion outcomes are live facts). */
+function sendJson(res, status, payload) {
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.end(JSON.stringify(payload))
+}
+
+/** 405 with the route's one supported method. */
+function sendMethodNotAllowed(res) {
+  res.statusCode = 405
+  res.setHeader('allow', 'POST')
+  res.end()
+}
+
+/** Collect a bounded request body as UTF-8 text; null past the ceiling (stream drained). */
+async function readBoundedBody(req) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.byteLength
+    if (size > MAX_BODY_BYTES) {
+      req.resume()
+      return null
+    }
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks, size).toString('utf8')
+}
+
+/** Validate one delete body at the wire: a JSON object with one string session id. */
+function parseDeleteBody(text) {
+  let body
+  try {
+    body = JSON.parse(text)
+  } catch {
+    // A non-JSON body is exactly the unusable case.
+    return null
+  }
+  if (typeof body !== 'object' || body === null) return null
+  const { sessionId } = body
+  return typeof sessionId === 'string' && SESSION_ID.test(sessionId) ? { sessionId } : null
+}
+
+/** Whether the running Host still holds this Session in memory (open or running). */
+function isLive(ctx, sessionId) {
+  return ctx.get('agents')?.get(sessionId) !== undefined
+    || ctx.get('sessions')?.get(sessionId) !== undefined
+}
+
+/**
+ * The target Session plus every subagent Session descended from it.
+ * @param {string} rootId - the chat being deleted.
+ * @param {readonly {id: string, parentSession?: string}[]} headers - stored Session headers.
+ * @returns the ids to purge, parents before children.
+ */
+function deletionTargets(rootId, headers) {
+  const childrenOf = new Map()
+  for (const header of headers) {
+    const parent = header.parentSession
+    if (parent === undefined) continue
+    const children = childrenOf.get(parent)
+    if (children === undefined) childrenOf.set(parent, [header.id])
+    else children.push(header.id)
+  }
+  const targets = [rootId]
+  const seen = new Set(targets)
+  for (let index = 0; index < targets.length && targets.length < MAX_TARGETS; index += 1) {
+    for (const child of childrenOf.get(targets[index]) ?? []) {
+      if (seen.has(child)) continue
+      seen.add(child)
+      targets.push(child)
+    }
+  }
+  return targets
+}
+
+/**
+ * Permanently delete one stored Session and its subagent transcripts.
+ *
+ * Phases, in order:
+ * 1. Refuse a Session any live Agent still holds (open, running, or mid-turn).
+ * 2. Archive the target with `stopActivity`, which stops running work and lets
+ *    the shipped providers schedule their archive follow-ups first.
+ * 3. Remove every target's stored log directory from disk.
+ * 4. Delete the derived projection-cache records.
+ * 5. Clear workspace membership, the archive set, and the pin set.
+ *
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ * @param {string} sessionId - the chat to delete.
+ * @returns the removed directories and every purged Session id.
+ */
+async function deleteChat(ctx, sessionId) {
+  const persistence = ctx.get('sessionPersistence')
+  if (persistence === undefined) {
+    throw new DeleteError(503, 'chat-delete/unavailable', 'Session storage is not mounted in this profile.')
+  }
+  const target = await persistence.stat(sessionId)
+  if (target === undefined) {
+    throw new DeleteError(404, 'chat-delete/not-found', `Session '${sessionId}' does not exist.`)
+  }
+  if (isLive(ctx, sessionId)) {
+    throw new DeleteError(
+      409,
+      'chat-delete/active',
+      `Session '${sessionId}' is open or running. Switch to another chat, then delete it.`,
+    )
+  }
+
+  const snapshots = await persistence.list()
+  const targets = deletionTargets(sessionId, snapshots.map(snapshot => snapshot.header))
+  for (const id of targets) {
+    if (id !== sessionId && isLive(ctx, id)) {
+      throw new DeleteError(
+        409,
+        'chat-delete/active',
+        `Session '${sessionId}' has a running subagent ('${id}'). Stop it, then delete the chat.`,
+      )
+    }
+  }
+
+  const registry = ctx.get('workspaceRegistry')
+  if (registry !== undefined && !registry.archivedSessionIds.includes(sessionId)) {
+    // Stops running work and schedules archive follow-ups (jobs, schedules,
+    // worktrees) while the log is still readable. Archive is a courtesy to the
+    // shipped providers: the chat is not live, so a refusal here must not
+    // block a delete the user already confirmed.
+    try {
+      await registry.archiveSession(sessionId, { stopActivity: true })
+    } catch (error) {
+      ctx.logger.warn(`chat-delete: archiving '${sessionId}' before deletion failed: ${String(error)}`)
+    }
+  }
+
+  const removed = []
+  for (const id of targets) {
+    const snapshot = await persistence.stat(id)
+    const path = snapshot?.location?.path
+    if (path === undefined) continue
+    const directory = dirname(path)
+    // The backend owns this location; refuse anything that is not a real
+    // per-Session directory so a surprising artifact path cannot delete a parent.
+    if (!isAbsolute(directory) || parse(directory).root === directory) {
+      throw new DeleteError(500, 'chat-delete/unsafe-path', `Refusing to remove '${directory}'.`)
+    }
+    await rm(directory, { recursive: true, force: true })
+    removed.push(directory)
+  }
+
+  const domain = ctx.get('storageDomain')?.get('session_projcache')
+  if (domain !== undefined) {
+    try {
+      await domain.table('sessions').deleteMany(targets)
+    } catch (error) {
+      // Derived cache records are disposable; a stale one costs a tail replay.
+      ctx.logger.warn(`chat-delete: projection cache cleanup failed for '${sessionId}': ${String(error)}`)
+    }
+  }
+
+  if (registry !== undefined) {
+    // The rows are already gone from disk, so the projection hides them even
+    // when one of these bookkeeping writes fails; log rather than fail the
+    // user's delete after the transcript is unrecoverable.
+    for (const workspace of registry.list()) {
+      for (const id of targets) {
+        // Idempotent: a chat this workspace never accounted resolves without
+        // writing, so a stale durable id is pruned even when the log listing
+        // already hid it.
+        try {
+          await workspace.detachSession(id)
+        } catch (error) {
+          ctx.logger.warn(`chat-delete: detaching '${id}' from workspace '${workspace.id}' failed: ${String(error)}`)
+        }
+      }
+    }
+    for (const id of targets) {
+      if (registry.archivedSessionIds.includes(id)) {
+        try {
+          await registry.unarchiveSession(id)
+        } catch (error) {
+          ctx.logger.warn(`chat-delete: clearing the archive entry for '${id}' failed: ${String(error)}`)
+        }
+      }
+      if (registry.pinnedSessionIds.includes(id)) {
+        try {
+          await registry.unpinSession(id)
+        } catch (error) {
+          ctx.logger.warn(`chat-delete: clearing the pin entry for '${id}' failed: ${String(error)}`)
+        }
+      }
+    }
+  }
+
+  return { removed, targets }
+}
+
+// Exported for the bundle's own contract test; the Loader ignores extra names.
+export { deleteChat }
+
+/** Register the delete route behind the connection trust fence. */
+export function apply(ctx) {  const rejected = (req, res) => {
+    const rejection = ctx.connection.requestRejection(req)
+    if (rejection === undefined) return false
+    res.statusCode = rejection
+    res.end()
+    return true
+  }
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: ROUTE_PATH,
+    handler: async (req, res) => {
+      if (rejected(req, res)) return
+      if (req.method !== 'POST') {
+        sendMethodNotAllowed(res)
+        return
+      }
+      const essence = String(req.headers['content-type']).split(';', 1)[0]?.trim().toLowerCase()
+      if (essence !== 'application/json') {
+        sendJson(res, 415, { code: 'chat-delete/media-type', message: 'content-type must be application/json' })
+        return
+      }
+      let text
+      try {
+        text = await readBoundedBody(req)
+      } catch {
+        sendJson(res, 400, { code: 'chat-delete/bad-request', message: 'request body unreadable' })
+        return
+      }
+      if (text === null) {
+        sendJson(res, 413, { code: 'chat-delete/too-large', message: 'request body is too large' })
+        return
+      }
+      const body = parseDeleteBody(text)
+      if (body === null) {
+        sendJson(res, 400, { code: 'chat-delete/bad-request', message: 'body must be JSON with a string "sessionId"' })
+        return
+      }
+      try {
+        const result = await deleteChat(ctx, body.sessionId)
+        ctx.logger.info(
+          `chat-delete: removed ${String(result.targets.length)} session(s) for '${body.sessionId}' `
+          + `(${String(result.removed.length)} log director${result.removed.length === 1 ? 'y' : 'ies'})`,
+        )
+        sendJson(res, 200, { ok: true, deleted: result.targets.length })
+      } catch (error) {
+        if (error instanceof DeleteError) {
+          sendJson(res, error.status, { code: error.code, message: error.message })
+          return
+        }
+        ctx.logger.warn(`chat-delete: deleting '${body.sessionId}' failed: ${String(error)}`)
+        sendJson(res, 500, { code: 'chat-delete/failed', message: String(error instanceof Error ? error.message : error) })
+      }
+    },
+  }), `chat-delete: POST ${ROUTE_PATH}`)
+}

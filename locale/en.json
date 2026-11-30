@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Chat deletion",
+    "description": "Permanently delete a chat and its stored transcript from this device, instead of only archiving it.",
+    "detail": "docs/DETAIL.md"
+  }
+}

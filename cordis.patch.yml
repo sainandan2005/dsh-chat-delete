@@ -1,0 +1,4 @@
+# Chat deletion bundle: one Host route plus one browser plugin row.
+- insert:
+    - id: chat-delete
+      name: '@local/chat-delete'

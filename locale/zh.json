@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "永久删除对话",
+    "description": "从本机永久删除对话及其存储的聊天记录，而不仅仅是归档。",
+    "detail": "docs/DETAIL.md"
+  }
+}

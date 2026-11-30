@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Syntax check
+        run: |
+          node --check index.js
+          node --check client.js
+
+      - name: Manifest and locale JSON parse
+        run: |
+          node -e "const fs=require('node:fs');for (const f of ['package.json','locale/en.json','locale/zh.json']) JSON.parse(fs.readFileSync(f,'utf8'))"
+
+      - name: Contract test
+        run: node test/delete-contract.test.mjs

@@ -1,0 +1,135 @@
+// Contract test for the destructive path: deleteChat over a fake Host context.
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { deleteChat } from '../index.js'
+
+const root = mkdtempSync(join(tmpdir(), 'chat-delete-test-'))
+const calls = []
+
+function makeSession(id, parentSession) {
+  const directory = join(root, id)
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'session.v4.jsonl.zstd'), 'log')
+  return { header: { id, version: 4, createdAt: 1, cwd: root, ...(parentSession ? { parentSession } : {}) }, directory }
+}
+
+const target = makeSession('session-target', undefined)
+const child = makeSession('session-child', 'session-target')
+const grandchild = makeSession('session-grandchild', 'session-child')
+const unrelated = makeSession('session-other', undefined)
+
+function fakeContext({ live = [], archived = [], pinned = [], workspaces = [] } = {}) {
+  const headers = [target, child, grandchild, unrelated].map(entry => entry.header)
+  const byId = new Map([target, child, grandchild, unrelated].map(entry => [entry.header.id, entry]))
+  const state = { archived: [...archived], pinned: [...pinned] }
+  const ctx = {
+    logger: { info: () => {}, warn: (message) => calls.push(['warn', message]) },
+    get(name) {
+      if (name === 'agents' || name === 'sessions') {
+        return { get: id => (live.includes(id) ? { id } : undefined) }
+      }
+      if (name === 'sessionPersistence') {
+        return {
+          async stat(id) {
+            const entry = byId.get(id)
+            calls.push(['stat', id])
+            return entry === undefined ? undefined : {
+              header: entry.header,
+              location: { kind: 'jsonl', path: join(entry.directory, 'session.v4.jsonl.zstd') },
+            }
+          },
+          async list() { return headers.map(header => ({ header })) },
+        }
+      }
+      if (name === 'workspaceRegistry') {
+        return {
+          get archivedSessionIds() { return state.archived },
+          get pinnedSessionIds() { return state.pinned },
+          async archiveSession(id) { calls.push(['archive', id]); state.archived.push(id) },
+          async unarchiveSession(id) {
+            calls.push(['unarchive', id])
+            state.archived = state.archived.filter(value => value !== id)
+          },
+          async unpinSession(id) {
+            calls.push(['unpin', id])
+            state.pinned = state.pinned.filter(value => value !== id)
+          },
+          list() { return workspaces },
+        }
+      }
+      if (name === 'storageDomain') {
+        return {
+          get(domainName) {
+            assert.equal(domainName, 'session_projcache')
+            return {
+              table(tableName) {
+                assert.equal(tableName, 'sessions')
+                return { async deleteMany(keys) { calls.push(['cache', ...keys]); return keys.length } }
+              },
+            }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  return { ctx, state }
+}
+
+// 1. The happy path purges the target, its subagent descendants, and nothing else.
+{
+  calls.length = 0
+  const removed = []
+  const workspace = {
+    id: 'ws-1',
+    sessionIds: ['session-target', 'session-other'],
+    async detachSession(id) { calls.push(['detach', id]); removed.push(id) },
+  }
+  const { ctx, state } = fakeContext({ workspaces: [workspace], archived: ['session-target'], pinned: [] })
+  const result = await deleteChat(ctx, 'session-target')
+
+  assert.equal(result.targets.length, 3, 'target plus two descendants')
+  assert.deepEqual([...result.targets].sort(), ['session-child', 'session-grandchild', 'session-target'])
+  for (const entry of [target, child, grandchild]) {
+    assert.equal(existsSync(entry.directory), false, `${entry.header.id} directory removed`)
+  }
+  assert.equal(existsSync(unrelated.directory), true, 'unrelated session untouched')
+  assert.deepEqual(removed.sort(), ['session-child', 'session-grandchild', 'session-target'],
+    'every purged chat is detached; unrelated ids are untouched')
+  assert.deepEqual(calls.filter(call => call[0] === 'cache')[0].slice(1).sort(),
+    ['session-child', 'session-grandchild', 'session-target'])
+  assert.equal(state.archived.includes('session-target'), false, 'archive entry cleared')
+  const order = calls.map(call => call[0])
+  assert.ok(order.indexOf('archive') < order.lastIndexOf('stat'), 'archive precedes the removal stats')
+  assert.ok(order.indexOf('archive') < order.indexOf('cache'), 'archive precedes cache cleanup')
+  assert.ok(order.lastIndexOf('stat') < order.indexOf('detach'), 'log removal precedes bookkeeping')
+}
+
+// 2. A live Agent refuses before any write or removal.
+{
+  calls.length = 0
+  const { ctx } = fakeContext({ live: ['session-other'] })
+  await assert.rejects(() => deleteChat(ctx, 'session-other'), (error) => {
+    assert.equal(error.code, 'chat-delete/active')
+    assert.equal(error.status, 409)
+    return true
+  })
+  assert.equal(existsSync(unrelated.directory), true)
+  assert.deepEqual(calls.filter(call => ['archive', 'cache', 'detach', 'unarchive'].includes(call[0])), [],
+    'no archive, cache, or bookkeeping work')
+}
+
+// 3. Unknown ids report not-found without touching disk.
+{
+  calls.length = 0
+  const { ctx } = fakeContext()
+  await assert.rejects(() => deleteChat(ctx, 'session-00000000-0000-4000-8000-000000000000'), (error) => {
+    assert.equal(error.code, 'chat-delete/not-found')
+    return true
+  })
+}
+
+rmSync(root, { recursive: true, force: true })
+console.log('chat-delete contract test: PASS')
