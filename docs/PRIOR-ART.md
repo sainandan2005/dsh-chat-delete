@@ -33,8 +33,9 @@ Reading the prior art made the engineering problem clearer than my first attempt
 
 ## What this repository claims — and does not
 
-It does **not** claim to be the best daily driver. For real use, `dsh-plugin-session-cleaner` (open sessions, browser
-notification, tests) or `dsh-delete-chat` (trash-first safety) are ahead.
+It does **not** claim to be the best daily driver. For real use, `dsh-delete-chat` (trash-first safety, restorable
+deletions) or `dsh-session-delete` (attachment reference counting, per-category selection) are ahead, and both solve
+the same "stop what is running, then delete" problem this plugin now shares.
 
 It claims three things:
 

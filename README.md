@@ -22,12 +22,12 @@ argues for the upstream API that would make this plugin unnecessary.
 
 | | |
 |---|---|
-| **Surface** | `⋯` / right-click menu on any chat → **Delete permanently…**, with a confirmation dialog |
+| **Surface** | `⋯` / right-click menu on any chat → **Delete permanently…**; a sidebar-foot action → **delete every archived chat at once** |
 | **Removes** | the session log directory, its projection-cache checkpoint, workspace membership, archive and pin entries, and all subagent transcripts of that chat |
-| **Refuses** | a chat still attached to a live Agent — its log has an open writer, so removing it underneath is unsafe |
+| **Stops first** | a turn that is still running is stopped (`agent.cancel`) and given up to 8 s to settle; only a turn that refuses to settle refuses the delete |
 | **Ships as** | a local DSH profile bundle (`dsh.bundle.patch` + a browser half in `dsh.client`) |
 | **Verified on** | DSH `0.2.2-rc.5`, Windows 11, Desktop profile |
-| **Not verified** | rendered dialog and a real click — no browser automation was available (see [VERIFICATION.md](docs/VERIFICATION.md)) |
+| **Not verified** | rendered dialogs and a real click — no browser automation was available (see [VERIFICATION.md](docs/VERIFICATION.md)) |
 
 ---
 
@@ -56,10 +56,13 @@ composition *is* the interesting engineering problem, and it is what this reposi
 ```mermaid
 flowchart LR
   A["Session menu row<br/>sidebar.workspaces.session.menu.item"] --> B["Confirmation dialog<br/>shell.overlay"]
+  A2["Archived-set action<br/>sidebar.footer.action"] --> B2["Bulk confirmation<br/>shell.overlay"]
   B -->|"POST /chat-delete/delete"| C{"connection.requestRejection"}
+  B2 -->|"POST /chat-delete/delete, once per chat"| C
   C -->|"401 / 403"| X["Refused before any Host work"]
   C -->|"owner peer"| D["deleteChat()"]
-  D --> E["1 · archive(stopActivity)<br/>stop work, schedule follow-ups"]
+  D --> E0["0 · stop running turns<br/>agent.cancel + bounded settle"]
+  E0 --> E["1 · archive(stopActivity)<br/>schedule follow-ups"]
   E --> F["2 · remove log directories<br/>target + subagent transcripts"]
   F --> G["3 · projection cache<br/>deleteMany(ids)"]
   G --> H["4 · registry bookkeeping<br/>detach · unarchive · unpin"]
@@ -69,9 +72,12 @@ flowchart LR
 
 The ordering is the design, not an implementation detail:
 
-1. **Archive with `stopActivity` first.** That is the shipped mechanism for stopping running work (turns, subagent
-   trees, owned jobs, active schedules) and for admitting archive follow-ups such as Git-worktree reclamation. It runs
-   while the log still exists, so those providers can read it.
+0. **Stop, don't ask.** Deleting is the confirmation, so a turn still running is cancelled the way the user's own stop
+   does (`agent.cancel({ kind: 'user' })`) and the Host waits up to 8 s for it to settle. A loaded-but-idle chat — the
+   common case after switching away — is deleted without stopping anything. Only a turn that ignores the stop refuses
+   the delete, because only then is its log writer still live.
+1. **Archive with `stopActivity` first.** That is the shipped mechanism for admitting archive follow-ups such as
+   Git-worktree reclamation. It runs while the log still exists, so those providers can read it.
 2. **Remove the stored logs.** The backend resolves each session's physical artifact, so the plugin never guesses a
    path: it asks `sessionPersistence.stat(id)` for `location.path` and removes that session's own directory.
 3. **Drop the derived checkpoint.** Projection-cache records are disposable, but leaving one behind leaves a chat's
@@ -90,8 +96,9 @@ DSH Desktop manages its own profile, so the bundle is installed through the app 
 1. **Plugins → Add plugin** and choose this directory (local path install), or
 2. `plugin_manager` action `install_bundle` with this directory as the target.
 
-Then use **⋯ → Delete permanently…** on a chat. The Host half is a route on the running Web server; the browser half
-registers into the sidebar menu.
+Then use **⋯ → Delete permanently…** on a chat, or the sidebar-foot action to purge every archived chat. The Host half
+is a route on the running Web server; the browser half registers into the sidebar menu, the sidebar foot, and the
+overlay layer.
 
 > The package is `@local/chat-delete` and marked `"private": true` on purpose: this is a profile bundle, not an npm
 > package. Renaming it only changes the Loader row.
@@ -103,13 +110,17 @@ registers into the sidebar menu.
 **Host half — [`index.js`](index.js).** A Cordis plugin declaring `inject: ['webServer', 'connection']`. It registers
 `POST /chat-delete/delete`, applies `connection.requestRejection()` before touching anything, validates the wire body
 (`application/json`, 16 KiB ceiling, session-id whitelist), and composes the purge from the existing services:
-`sessionPersistence`, `workspaceRegistry`, `storageDomain`, and the in-memory `sessions` / `agents` registries.
+`sessionPersistence`, `workspaceRegistry`, `storageDomain`, and the in-memory `agents` registry (for the `running` status
+the shipped archive admission also uses).
 
 **Browser half — [`client.js`](client.js).** A module-loader plugin that registers a row in
-`sidebar.workspaces.session.menu.item` (the documented legacy seat rendered before the built-in Archive action), a
-confirmation dialog in the frame-wide `shell.overlay`, and a post-delete notice. It calls the Host with a
-document-relative `fetch`, which is the same carrier the shipped `open-in-app` plugin uses, then refreshes the Session
-roster so the row disappears without a reload.
+`sidebar.workspaces.session.menu.item` (the documented legacy seat rendered before the built-in Archive action), an
+archived-set action in `sidebar.footer.action`, two confirmation dialogs and one notice in the frame-wide
+`shell.overlay`. Deleting a chat goes through the shipped `uiWorkspace.archiveSession(…, { stopActivity: true })` first:
+that stops a running turn and, when the chat is the one on screen, clears the selection — so the UI never keeps pointing
+at a log the Host is about to remove. The Host call itself is a document-relative `fetch`, the same carrier the shipped
+`open-in-app` plugin uses, followed by a Session-roster refresh so rows disappear without a reload. The bulk action purges
+the archived set one chat at a time through the same route, so a single failure does not abort the batch.
 
 Why a raw route instead of a Typert Remote? A third-party bundle cannot generate the Typert schema artifacts that the
 shipped `dsh-api-*` packages compile against; a fence-guarded route is the supported pattern for plugin-owned Host
@@ -121,10 +132,12 @@ operations, and it keeps the client dependency-free.
 
 | Decision | Alternative | Why |
 |---|---|---|
-| Refuse a live session | Stop the Agent, then delete | A live session owns an open log handle; the append path could rebuild the file after deletion. Refusing keeps the destructive path free of races. |
+| Delete a loaded chat | Refuse any session still attached to an Agent | "Loaded" is not "open": the Host keeps Session and Agent objects resident after the operator switches away, so a residency check refuses deletes the user can plainly see are safe. The shipped archive admission (`workspace/session-activity`) calls a chat busy only while the Agent's status is `running`; deletion follows that same signal. |
+| Stop, then wait | Refuse a running chat | The user already confirmed an irreversible action; making them find Stop first is ceremony. The stop is the user's own (`agent.cancel({ kind: 'user' })`), and the bounded settle wait keeps the log writer from racing the removal. |
 | Archive first | Delete directly | The `workspace/session-stop` and `workspace/session-archived` events are the shipped extension points for *stopping work* and *reclaiming resources*. Reusing them keeps the plugin from re-implementing job/schedule/worktree cleanup. |
 | Delete logs before registry rows | Registry first | A failed log removal after detaching would leave an invisible-but-present transcript; deleting first means any later failure degrades to "hidden", never "resurrected". |
 | Best-effort bookkeeping | Fail the whole delete | After the transcript is irrecoverable, a cache or membership write failure must not tell the user the delete failed. |
+| Bulk over the archived set, one route call per chat | A batch Host route | The archived set is what the sidebar already exposes; per-chat calls reuse the same validation and partial-failure story the single delete has, with no second wire contract to keep in sync. |
 | No agent tool | `delete_chat` tool | Irreversible deletion is user authority. The Harness's plugin guidance keeps destructive, authority-bearing actions out of the model's tool set. |
 | Trust-fenced route | Unauthenticated localhost route | The fence enforces Host/Origin trust and the browser login cookie, so a local page cannot trigger deletion by CSRF. |
 
@@ -142,9 +155,10 @@ chat-delete contract test: PASS
 ```
 
 The contract test drives the real `deleteChat` against a fake Host context and asserts: target + subagent transcripts
-are purged and unrelated sessions are untouched; a live session is refused **before** any archive, stat, cache or
-bookkeeping call; an unknown id reports not-found with no disk work; archive precedes removal and removal precedes
-bookkeeping.
+are purged and unrelated sessions are untouched; an **idle-but-loaded** Agent does not block; a **running** turn is
+cancelled and the delete proceeds once it settles; a turn that refuses to settle refuses the delete with
+`chat-delete/running` **before** any archive, stat, cache or bookkeeping call; an unknown id reports not-found with no
+disk work; an orphaned reference is repaired; and archive precedes removal, which precedes bookkeeping.
 
 Live checks on the running Host:
 
@@ -153,7 +167,8 @@ Live checks on the running Host:
 | `POST /chat-delete/delete` without browser auth | **401** from the connection fence |
 | `POST /chat-delete/<unknown>` (no such route) | **405** from the static fallback |
 | Client slot `sidebar.workspaces.session.menu.item` | occupant `chat-delete.menu`, active |
-| Client slot `shell.overlay` | occupants `chat-delete.dialog`, `chat-delete.toast`, active |
+| Client slot `sidebar.footer.action` | occupant `chat-delete.bulk`, active |
+| Client slot `shell.overlay` | occupants `chat-delete.dialog`, `chat-delete.bulk-dialog`, `chat-delete.toast`, active |
 | Bundle installation | `application: applied`, row `include:chat-delete` |
 
 The 401/405 pair is what proves the route exists *and* is fenced: an unregistered POST path answers 405, so the 401 can
@@ -164,10 +179,10 @@ only come from the registered route's own first line. Full commands, environment
 
 ## Limits, stated plainly
 
-- **An open chat cannot be deleted.** Switch away first. On Windows the log is opened with `FILE_SHARE_DELETE` and the
-  write lock is a kernel semaphore rather than a file lock, so removal while open is *possible* — the shipped
-  session-cleaner plugin does exactly that. This bundle keeps the stricter rule because it cannot release the Host's
-  in-memory `Session` object afterwards (DSH exposes no interface for that).
+- **A chat whose turn refuses to stop cannot be deleted.** Deleting stops a running turn the way the Stop button does and
+  waits up to 8 s for it to settle. A turn that outlives that window keeps its log writer live — the refusal says which
+  chat is still working, and retrying after Stop succeeds. A chat that is merely loaded (switched away from, not
+  generating) is deleted without ceremony.
 - **A chat whose log is already gone can still be repaired.** Deleting it again clears the stale archive, pin and
   workspace entries and the leftover projection checkpoint instead of answering "not found" — the cleanup is
   idempotent, so a half-finished earlier attempt never leaves a row that can't be removed.
@@ -175,9 +190,10 @@ only come from the registered route's own first line. Full commands, environment
   deleting them with one chat could corrupt another. Prior art with reference counting covers this.
 - **Worktree reclamation is a follow-up, not a transaction.** If the archive follow-up loses its race with log removal,
   it logs a warning and the worktree directory may remain.
-- **No bulk delete.** The shipped sidebar exposes only single-session seats to plugins; multi-select would require
-  replacing the workspace browser rather than extending it.
-- **UI verification is incomplete.** The slot registrations and Host route were verified live; the rendered dialog and
+- **Bulk delete covers the archived set, not arbitrary selection.** The shipped sidebar exposes single-session and
+  archived-set seats to plugins; multi-select would require replacing the workspace browser rather than extending it.
+  The foot action purges the archived set one chat at a time and reports any that survive.
+- **UI verification is incomplete.** The slot registrations and Host route were verified live; the rendered dialogs and
   a real click were not, because no browser automation was available in the build environment.
 
 ---
@@ -208,7 +224,7 @@ capability should exist, but *which layer owns the invariant*.
 
 ```text
 index.js                     Host plugin: trust-fenced route + purge pipeline
-client.js                    Browser plugin: menu row, dialog, notice
+client.js                    Browser plugin: menu row, archived-set action, dialogs, notice
 cordis.patch.yml             Profile row inserted by the bundle
 locale/                      Plugin Manager metadata (en, zh)
 docs/DESIGN.md               Harness internals, invariants, failure modes, decision log

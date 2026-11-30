@@ -2,12 +2,13 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { deleteChat } from '../index.js'
 
 const root = mkdtempSync(join(tmpdir(), 'chat-delete-test-'))
 const calls = []
 
+/** One stored Session fixture: a directory with a log file and a header. */
 function makeSession(id, parentSession) {
   const directory = join(root, id)
   mkdirSync(directory, { recursive: true })
@@ -15,26 +16,59 @@ function makeSession(id, parentSession) {
   return { header: { id, version: 4, createdAt: 1, cwd: root, ...(parentSession ? { parentSession } : {}) }, directory }
 }
 
+// 1. The happy path purges the target, its subagent descendants, and nothing else.
 const target = makeSession('session-target', undefined)
 const child = makeSession('session-child', 'session-target')
 const grandchild = makeSession('session-grandchild', 'session-child')
+// An unrelated chat that must survive every case until the ordering case.
 const unrelated = makeSession('session-other', undefined)
-// A chat whose project no longer belongs to any workspace: the sidebar shows it,
-// the registry does not account for it. This is the "ungrouped chat" shape.
+// A chat whose project belongs to no workspace: shown in the sidebar but
+// accounted for by nobody. This is the "ungrouped chat" shape.
 const ungrouped = makeSession('session-ungrouped', undefined)
+// A chat whose Agent is still resident (loaded) but idle: the Host keeps
+// Sessions and Agents after the operator switches away, and that must not
+// block a delete.
+const idle = makeSession('session-idle', undefined)
+// A chat that is running a turn, but whose cancellation settles promptly.
+const quick = makeSession('session-quick', undefined)
+// A chat whose running turn refuses to settle inside the grace window.
+const stubborn = makeSession('session-stubborn', undefined)
+// A parent whose subagent keeps running past the grace window.
+const runawayParent = makeSession('session-runaway-parent', undefined)
+const runawayChild = makeSession('session-runaway-child', 'session-runaway-parent')
 
-const fixtures = [target, child, grandchild, unrelated, ungrouped]
+const fixtures = [target, child, grandchild, unrelated, ungrouped, idle, quick, stubborn, runawayParent, runawayChild]
 
-function fakeContext({ live = [], archived = [], pinned = [], workspaces = [] } = {}) {
+/**
+ * Build a fake Host context over the fixtures.
+ * @param {object} options
+ * @param {string[]} options.running - ids whose Agent is inside a turn.
+ * @param {string[]} options.resident - ids whose Agent is loaded but idle.
+ * @param {string[]} options.stubborn - running ids that ignore cancellation.
+ * @param {string[]} options.archived - ids in the registry's archive set.
+ * @param {string[]} options.pinned - ids in the registry's pin set.
+ * @param {object[]} options.workspaces - workspaces the registry lists.
+ */
+function fakeContext({ running = [], resident = [], stubborn: unmovable = [], archived = [], pinned = [], workspaces = [] } = {}) {
   const headers = fixtures.map(entry => entry.header)
   const byId = new Map(fixtures.map(entry => [entry.header.id, entry]))
   const state = { archived: [...archived], pinned: [...pinned] }
+  const statuses = new Map([...running.map(id => [id, 'running']), ...resident.map(id => [id, 'idle'])])
+  const agentOf = (id) => {
+    if (!statuses.has(id)) return undefined
+    return {
+      get status() { return statuses.get(id) },
+      cancel() {
+        calls.push(['cancel', id])
+        if (!unmovable.includes(id)) statuses.set(id, 'idle')
+      },
+    }
+  }
   const ctx = {
     logger: { info: () => {}, warn: (message) => calls.push(['warn', message]) },
     get(name) {
-      if (name === 'agents' || name === 'sessions') {
-        return { get: id => (live.includes(id) ? { id } : undefined) }
-      }
+      if (name === 'agents') return { get: agentOf }
+      if (name === 'sessions') return { get: () => undefined }
       if (name === 'sessionPersistence') {
         return {
           async stat(id) {
@@ -83,25 +117,30 @@ function fakeContext({ live = [], archived = [], pinned = [], workspaces = [] } 
   return { ctx, state }
 }
 
-// 1. The happy path purges the target, its subagent descendants, and nothing else.
+const destructiveCalls = (list) => list.filter(call =>
+  ['archive', 'cache', 'detach', 'unarchive', 'unpin'].includes(call[0]))
+
+// 1. A stored chat and its subagent transcripts are purged; descendants are
+//    included, an unrelated chat is untouched, and an already-archived target is
+//    not archived again.
 {
   calls.length = 0
-  const removed = []
+  const detached = []
   const workspace = {
     id: 'ws-1',
     sessionIds: ['session-target', 'session-other'],
-    async detachSession(id) { calls.push(['detach', id]); removed.push(id) },
+    async detachSession(id) { calls.push(['detach', id]); detached.push(id) },
   }
-  const { ctx, state } = fakeContext({ workspaces: [workspace], archived: ['session-target'], pinned: [] })
+  const { ctx, state } = fakeContext({ workspaces: [workspace], archived: ['session-target'] })
   const result = await deleteChat(ctx, 'session-target')
 
-  assert.equal(result.targets.length, 3, 'target plus two descendants')
+  assert.equal(result.stopped, 0, 'nothing was running')
   assert.deepEqual([...result.targets].sort(), ['session-child', 'session-grandchild', 'session-target'])
   for (const entry of [target, child, grandchild]) {
     assert.equal(existsSync(entry.directory), false, `${entry.header.id} directory removed`)
   }
   assert.equal(existsSync(unrelated.directory), true, 'unrelated session untouched')
-  assert.deepEqual(removed.sort(), ['session-child', 'session-grandchild', 'session-target'],
+  assert.deepEqual(detached.sort(), ['session-child', 'session-grandchild', 'session-target'],
     'every purged chat is detached; unrelated ids are untouched')
   assert.deepEqual(calls.filter(call => call[0] === 'cache')[0].slice(1).sort(),
     ['session-child', 'session-grandchild', 'session-target'])
@@ -112,54 +151,61 @@ function fakeContext({ live = [], archived = [], pinned = [], workspaces = [] } 
   assert.ok(order.indexOf('cache') < order.indexOf('detach'), 'cache cleanup precedes bookkeeping')
 }
 
-// 2. A live Agent refuses before any write or removal.
+// 2. A resident (loaded, idle) Agent is not a blocker: switching away from a
+//    chat leaves its Session loaded, and that must not refuse the delete.
 {
   calls.length = 0
-  const { ctx } = fakeContext({ live: ['session-other'] })
-  await assert.rejects(() => deleteChat(ctx, 'session-other'), (error) => {
-    assert.equal(error.code, 'chat-delete/active')
+  const { ctx } = fakeContext({ resident: ['session-idle'] })
+  const result = await deleteChat(ctx, 'session-idle')
+
+  assert.equal(result.stopped, 0)
+  assert.equal(existsSync(idle.directory), false, 'the idle chat is deleted')
+  assert.deepEqual(calls.filter(call => call[0] === 'cancel'), [],
+    'an idle Agent is never interrupted')
+}
+
+// 3. A running turn is stopped first (the delete is the confirmation), and the
+//    delete proceeds once the turn settles.
+{
+  calls.length = 0
+  const { ctx } = fakeContext({ running: ['session-quick'] })
+  const result = await deleteChat(ctx, 'session-quick', { runningGraceMs: 0 })
+
+  assert.equal(result.stopped, 1)
+  assert.equal(existsSync(quick.directory), false)
+  assert.deepEqual(calls.filter(call => call[0] === 'cancel').map(call => call[1]), ['session-quick'])
+}
+
+// 4. A turn that does not settle inside the grace window refuses the delete
+//    before anything is archived, removed, or forgotten.
+{
+  calls.length = 0
+  const { ctx } = fakeContext({ running: ['session-stubborn'], stubborn: ['session-stubborn'] })
+  await assert.rejects(() => deleteChat(ctx, 'session-stubborn', { runningGraceMs: 0 }), (error) => {
+    assert.equal(error.code, 'chat-delete/running')
     assert.equal(error.status, 409)
     return true
   })
-  assert.equal(existsSync(unrelated.directory), true)
-  assert.deepEqual(calls.filter(call => ['archive', 'cache', 'detach', 'unarchive'].includes(call[0])), [],
-    'no archive, cache, or bookkeeping work')
+  assert.equal(existsSync(stubborn.directory), true, 'the log survives the refusal')
+  assert.deepEqual(destructiveCalls(calls), [], 'no archive, cache, or bookkeeping work')
 }
 
-// 3. Unknown ids report not-found without touching disk.
+// 5. The same rule covers a running subagent transcript.
 {
   calls.length = 0
-  const { ctx } = fakeContext()
-  await assert.rejects(() => deleteChat(ctx, 'session-00000000-0000-4000-8000-000000000000'), (error) => {
-    assert.equal(error.code, 'chat-delete/not-found')
+  const { ctx } = fakeContext({ running: ['session-runaway-child'], stubborn: ['session-runaway-child'] })
+  await assert.rejects(() => deleteChat(ctx, 'session-runaway-parent', { runningGraceMs: 0 }), (error) => {
+    assert.equal(error.code, 'chat-delete/running')
+    assert.match(error.message, /session-runaway-child/u)
     return true
   })
+  assert.equal(existsSync(runawayParent.directory), true)
+  assert.equal(existsSync(runawayChild.directory), true)
 }
 
-// 4. An orphaned reference is repaired: the log is already gone, but the id is
-//    still archived, so the delete clears the durable references instead of
-//    answering 404 and leaving the chat stuck forever.
-{
-  calls.length = 0
-  const workspace = {
-    id: 'ws-1',
-    sessionIds: ['session-target', 'session-other'],
-    async detachSession(id) { calls.push(['detach', id]) },
-  }
-  const { ctx, state } = fakeContext({ archived: ['session-ghost'], workspaces: [workspace] })
-  const result = await deleteChat(ctx, 'session-ghost')
-  assert.equal(result.alreadyGone, true)
-  assert.deepEqual(result.targets, ['session-ghost'])
-  assert.equal(state.archived.includes('session-ghost'), false, 'stale archive entry cleared')
-  assert.deepEqual(calls.filter(call => call[0] === 'cache').map(call => call[1]), ['session-ghost'],
-    'cache cleanup still runs for a missing log')
-  assert.ok(calls.some(call => call[0] === 'detach' && call[1] === 'session-ghost'),
-    'bookkeeping still detaches a missing log')
-}
-
-// 5. An ungrouped chat — visible in the sidebar but not accounted for by any
-//    workspace — is deleted: the log goes, the courtesy archive is rolled back,
-//    and the idempotent detach is still attempted for every workspace.
+// 6. An ungrouped chat — accounted for by no workspace — is deleted: the log
+//    goes, the courtesy archive is rolled back, and the idempotent detach is
+//    still attempted for every workspace.
 {
   calls.length = 0
   const workspace = {
@@ -185,7 +231,40 @@ function fakeContext({ live = [], archived = [], pinned = [], workspaces = [] } 
     'detach is attempted so a stale workspace entry is pruned')
 }
 
-// 6. Phase order for a chat that still has to be archived: archive first (so
+// 7. An orphaned reference is repaired: the log is already gone, but the id is
+//    still archived, so the delete clears the durable references instead of
+//    answering 404 and leaving the chat stuck forever.
+{
+  calls.length = 0
+  const workspace = {
+    id: 'ws-1',
+    sessionIds: ['session-target', 'session-other'],
+    async detachSession(id) { calls.push(['detach', id]) },
+  }
+  const { ctx, state } = fakeContext({ archived: ['session-ghost'], workspaces: [workspace] })
+  const result = await deleteChat(ctx, 'session-ghost')
+  assert.equal(result.alreadyGone, true)
+  assert.deepEqual(result.targets, ['session-ghost'])
+  assert.equal(state.archived.includes('session-ghost'), false, 'stale archive entry cleared')
+  assert.deepEqual(calls.filter(call => call[0] === 'cache').map(call => call[1]), ['session-ghost'],
+    'cache cleanup still runs for a missing log')
+  assert.ok(calls.some(call => call[0] === 'detach' && call[1] === 'session-ghost'),
+    'bookkeeping still detaches a missing log')
+}
+
+// 8. Unknown ids report not-found without touching disk.
+{
+  calls.length = 0
+  const { ctx } = fakeContext()
+  await assert.rejects(() => deleteChat(ctx, 'session-00000000-0000-4000-8000-000000000000'), (error) => {
+    assert.equal(error.code, 'chat-delete/not-found')
+    assert.equal(error.status, 404)
+    return true
+  })
+  assert.deepEqual(destructiveCalls(calls), [])
+}
+
+// 9. Phase order for a chat that still has to be archived: archive first (so
 //    providers schedule their follow-ups while the log is readable), then log
 //    removal, then cache cleanup, then bookkeeping.
 {

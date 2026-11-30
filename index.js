@@ -4,16 +4,20 @@
  * The shipped Harness archives chats but never removes their logs, so this
  * bundle adds one authenticated Host route that purges a Session's stored log
  * directory, its derived projection checkpoint, and its workspace bookkeeping
- * (membership, archive set, pin set). A Session still attached to a live Agent
- * is refused: its write handle is open, so the log cannot be removed safely.
+ * (membership, archive set, pin set).
  *
- * Order matters. The Session is archived first with `stopActivity` so the
- * shipped providers stop running work and schedule their archive follow-ups
- * (background jobs, schedules, worktrees) before anything on disk disappears.
- * Only then are the log directories removed, the projection cache row deleted,
- * and the registry bookkeeping cleared. Deleting the log first would also hide
- * the row — the workspace projection filters Sessions whose header is gone —
- * so a partial failure still converges on "the chat is gone".
+ * A Session that is merely loaded is deletable: deleting is the confirmation,
+ * so any turn it still runs is stopped the way the user's own stop does and the
+ * delete waits, bounded, for it to settle. Only a turn that refuses to settle
+ * refuses the delete, because its log writer is then still live.
+ *
+ * Order matters. Running turns are stopped first, then the target is archived
+ * with `stopActivity` so the shipped providers schedule their archive follow-ups
+ * (background jobs, schedules, worktrees) while the log is still readable. Only
+ * then are the log directories removed, the projection cache row deleted, and
+ * the registry bookkeeping cleared. Deleting the log first would also hide the
+ * row — the workspace projection filters Sessions whose header is gone — so a
+ * partial failure still converges on "the chat is gone".
  */
 
 import { rm } from 'node:fs/promises'
@@ -35,6 +39,16 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 
 /** A descendant walk cannot be unbounded. */
 const MAX_TARGETS = 500
+
+/**
+ * How long a delete waits for stopped turns to leave `running` before it
+ * refuses. A turn cancelled by `agent.cancel` settles its current step first,
+ * which is bounded by the provider stream, not by us.
+ */
+const RUNNING_GRACE_MS = 8000
+
+/** Poll interval while waiting for a stopped turn to settle. */
+const RUNNING_POLL_MS = 200
 
 /** A refusal the client can explain, with the HTTP status that carries it. */
 class DeleteError extends Error {
@@ -95,10 +109,57 @@ function parseDeleteBody(text) {
   return typeof sessionId === 'string' && SESSION_ID.test(sessionId) ? { sessionId } : null
 }
 
-/** Whether the running Host still holds this Session in memory (open or running). */
-function isLive(ctx, sessionId) {
-  return ctx.get('agents')?.get(sessionId) !== undefined
-    || ctx.get('sessions')?.get(sessionId) !== undefined
+/**
+ * Whether this Session's own Agent is inside a turn right now.
+ *
+ * A loaded Session is not the same thing as an open chat: the Host keeps the
+ * Session object and its Agent resident after the operator switches away, and
+ * the shipped archive path treats a turn — not residency — as the thing that
+ * blocks a lifecycle change (`workspace/session-activity` answers the `turn`
+ * family only while the Agent's status is `running`). Deletion follows the same
+ * rule so a chat that merely finished loading is deletable.
+ */
+function isRunning(ctx, sessionId) {
+  return ctx.get('agents')?.get(sessionId)?.status === 'running'
+}
+
+/**
+ * Stop every running target the way the shipped archive flow does: the user's
+ * own stop, `agent.cancel({ kind: 'user' })`, which also discards queued inbox
+ * input. Nothing is awaited to settlement here; {@link settleRunning} waits.
+ */
+function cancelRunning(ctx, targets) {
+  const agents = ctx.get('agents')
+  if (agents === undefined) return
+  for (const id of targets) {
+    const agent = agents.get(id)
+    if (agent?.status !== 'running') continue
+    try {
+      agent.cancel({ kind: 'user' })
+    } catch (error) {
+      // A turn that refused the stop is reported by settleRunning rather than
+      // failing here with a different error.
+      ctx.logger.warn(`chat-delete: stopping '${id}' failed: ${String(error)}`)
+    }
+  }
+}
+
+/**
+ * Wait, bounded, for stopped turns to leave `running`.
+ * @param ctx - Host context.
+ * @param targets - the Session ids being deleted.
+ * @param graceMs - how long to wait before giving up.
+ * @param pollMs - polling interval.
+ * @returns the ids still running when the grace expired (empty when settled).
+ */
+async function settleRunning(ctx, targets, graceMs, pollMs = RUNNING_POLL_MS) {
+  const deadline = Date.now() + graceMs
+  for (;;) {
+    const running = targets.filter(id => isRunning(ctx, id))
+    if (running.length === 0) return []
+    if (Date.now() >= deadline) return running
+    await new Promise(resolve => { setTimeout(resolve, pollMs) })
+  }
 }
 
 /**
@@ -150,12 +211,19 @@ function registryReferences(registry, sessionId) {
  * Permanently delete one stored Session and its subagent transcripts.
  *
  * Phases, in order:
- * 1. Refuse a Session any live Agent still holds (open, running, or mid-turn).
- * 2. Archive the target with `stopActivity`, which stops running work and lets
- *    the shipped providers schedule their archive follow-ups first.
+ * 1. Stop every target that is inside a turn, the way the archive flow does,
+ *    and wait (bounded) for those turns to settle. Only a turn that refuses to
+ *    settle still refuses the delete.
+ * 2. Archive the target with `stopActivity`, which lets the shipped providers
+ *    schedule their archive follow-ups first.
  * 3. Remove every target's stored log directory from disk.
  * 4. Delete the derived projection-cache records.
  * 5. Clear workspace membership, the archive set, and the pin set.
+ *
+ * A loaded Session is not an open chat: the Host keeps Session and Agent
+ * objects resident after the operator switches away, so residency alone must
+ * not block deletion. `running` is the shipped lifecycle signal (see
+ * `workspace/session-activity` in the Agent package) and the one used here.
  *
  * The operation is idempotent from the bookkeeping side: when the stored log is
  * already gone (deleted out of band, or by an earlier attempt that failed after
@@ -164,10 +232,11 @@ function registryReferences(registry, sessionId) {
  *
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
  * @param {string} sessionId - the chat to delete.
- * @returns the removed directories, every purged Session id, and whether the log
- *   was already absent.
+ * @param {{runningGraceMs?: number}} [options] - test seam for the settle wait.
+ * @returns the removed directories, every purged Session id, how many turns were
+ *   stopped, and whether the log was already absent.
  */
-async function deleteChat(ctx, sessionId) {
+async function deleteChat(ctx, sessionId, options = {}) {
   const persistence = ctx.get('sessionPersistence')
   if (persistence === undefined) {
     throw new DeleteError(503, 'chat-delete/unavailable', 'Session storage is not mounted in this profile.')
@@ -182,32 +251,35 @@ async function deleteChat(ctx, sessionId) {
     && references.workspaces.length === 0) {
     throw new DeleteError(404, 'chat-delete/not-found', `Session '${sessionId}' does not exist.`)
   }
-  if (snapshot !== undefined && isLive(ctx, sessionId)) {
-    throw new DeleteError(
-      409,
-      'chat-delete/active',
-      `Session '${sessionId}' is open or running. Switch to another chat, then delete it.`,
-    )
-  }
 
   const targets = snapshot === undefined
     ? [sessionId]
     : deletionTargets(sessionId, (await persistence.list()).map(entry => entry.header))
-  for (const id of targets) {
-    if (id !== sessionId && isLive(ctx, id)) {
+
+  const stopped = targets.filter(id => isRunning(ctx, id))
+  if (stopped.length > 0) {
+    // Deleting is the confirmation: stop what the chat was doing instead of
+    // asking the operator to press Stop first.
+    cancelRunning(ctx, stopped)
+    const stillRunning = await settleRunning(
+      ctx,
+      stopped,
+      options.runningGraceMs ?? RUNNING_GRACE_MS,
+    )
+    if (stillRunning.length > 0) {
       throw new DeleteError(
         409,
-        'chat-delete/active',
-        `Session '${sessionId}' has a running subagent ('${id}'). Stop it, then delete the chat.`,
+        'chat-delete/running',
+        `Session '${sessionId}' is still finishing a response (${stillRunning.join(', ')}). Stop it, then delete the chat.`,
       )
     }
   }
 
   if (snapshot !== undefined && !references.archived && registry !== undefined) {
-    // Stops running work and schedules archive follow-ups (jobs, schedules,
-    // worktrees) while the log is still readable. Archive is a courtesy to the
-    // shipped providers: the chat is not live, so a refusal here must not
-    // block a delete the user already confirmed.
+    // Schedules archive follow-ups (jobs, schedules, worktrees) while the log
+    // is still readable. Archive is a courtesy to the shipped providers: the
+    // turns are already stopped, so a refusal here must not block a delete the
+    // user already confirmed.
     try {
       await registry.archiveSession(sessionId, { stopActivity: true })
     } catch (error) {
@@ -291,7 +363,7 @@ async function deleteChat(ctx, sessionId) {
     }
   }
 
-  return { removed, targets, alreadyGone: snapshot === undefined }
+  return { removed, targets, stopped: stopped.length, alreadyGone: snapshot === undefined }
 }
 
 // Exported for the bundle's own contract test; the Loader ignores extra names.
@@ -343,12 +415,15 @@ export function apply(ctx) {
         ctx.logger.info(
           `chat-delete: removed ${String(result.removed.length)} log director`
           + `${result.removed.length === 1 ? 'y' : 'ies'} and cleared ${String(result.targets.length)} session id(s) `
-          + `for '${body.sessionId}'${result.alreadyGone ? ' (log was already gone)' : ''}`,
+          + `for '${body.sessionId}'`
+          + `${result.stopped > 0 ? `, stopping ${String(result.stopped)} running turn(s)` : ''}`
+          + `${result.alreadyGone ? ' (log was already gone)' : ''}`,
         )
         sendJson(res, 200, {
           ok: true,
           deleted: result.removed.length,
           cleared: result.targets.length,
+          stopped: result.stopped,
           alreadyGone: result.alreadyGone,
         })
       } catch (error) {

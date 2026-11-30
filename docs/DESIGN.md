@@ -50,8 +50,10 @@ entries. Each is owned by a different service, which is the entire difficulty.
    failure to do so must not resurrect the row.
 3. **One live writer per session.** The backend claims single-writer ownership; on POSIX via `flock`, on Windows via "a
    named kernel semaphore derived from that path, with no filesystem footprint" (`dsh-session-persistence-jsonl`,
-   README). The append path can recreate a file behind a deletion it does not observe. **Never delete under a live
-   writer.**
+   README). The append path can recreate a file behind a deletion it does not observe. **Never delete under a writer
+   that is producing events**: a loaded-but-idle Session still owns its writer (the agent lifecycle attaches one to
+   every published session), which is why the pipeline stops running turns and settles them rather than
+   inspecting residency, and why the browser half archives the chat first so no view keeps appending to it.
 4. **Derived state is disposable; durable state is not.** Projection checkpoints and the in-memory projection registry
    may be dropped or rebuilt. Workspace records and archive/pin sets are durable user state and must be cleaned through
    their public methods, never by rewriting `workspace.json`.
@@ -63,13 +65,13 @@ entries. Each is owned by a different service, which is the entire difficulty.
 ## 3. The purge pipeline
 
 ```
-deleteChat(sessionId)
+deleteChat(sessionId, { runningGraceMs })
   │
-  ├─ 0. existence        persistence.stat(id) ── absent ──▶ 404 not-found
-  ├─ 1. liveness         agents.get(id) || sessions.get(id) ── live ──▶ 409 active
-  ├─ 2. descendants      persistence.list() → parentSession chain
-  │                      (each descendant re-checked for liveness)
-  ├─ 3. stop + follow-up registry.archiveSession(id, { stopActivity: true })
+  ├─ 0. existence        persistence.stat(id) ── absent, unreferenced ──▶ 404 not-found
+  ├─ 1. descendants      persistence.list() → parentSession chain
+  ├─ 2. stop + settle    for each target: agent.status === 'running' → agent.cancel({ kind: 'user' })
+  │                      wait (≤ 8 s, polled) for running → idle ── still running ──▶ 409 running
+  ├─ 3. follow-up        registry.archiveSession(id, { stopActivity: true })
   │                      best-effort: a refusal is logged, not fatal
   ├─ 4. logs             for each id: stat(id).location.path → rm(dirname)
   ├─ 5. cache            storageDomain.get('session_projcache')
@@ -83,11 +85,15 @@ deleteChat(sessionId)
 **0–2 before any mutation.** The largest irreversible action in the design is `rm`. Everything that can reject a
 request happens before it.
 
-**3 before 4.** `archiveSession(..., { stopActivity: true })` is the one shipped extension point that stops a session's
-work through each provider's own cancellation path, and `workspace/session-archived` is where providers register
+**2 before 3–4.** Deleting is the confirmation, so a turn that is still running is stopped through the same call the
+shipped archive admission makes (`agent.cancel({ kind: 'user' })`), and the Host waits, bounded, for the Agent to leave
+`running`. The wait is what keeps the log writer from racing the removal; the timeout is what keeps a wedged turn from
+wedging the delete forever — it becomes a refusal instead.
+
+**3 before 4.** `archiveSession(..., { stopActivity: true })` is the shipped extension point where providers register
 follow-ups (the worktree plugin reclaims a clean, unreferenced checkout there). Running it while the log is still
-readable is what lets those providers find what they need. It is best-effort because the user's chat is provably idle
-(phase 1) and a bookkeeping refusal must not block a confirmed deletion.
+readable is what lets those providers find what they need. It is best-effort because the turns are known to have
+settled (phase 2) and a bookkeeping refusal must not block a confirmed deletion.
 
 **4 before 5–6.** If removal fails halfway, the chat is still present and nothing else has been touched. If removal
 succeeds and a later step fails, the chat is already gone from every listing: the projection filters sessions without a
@@ -100,24 +106,32 @@ Each failure is logged with enough detail to repair it by hand (`chat-delete: ..
 
 Subagent sessions are ordinary sessions whose header carries `parentSession`. They are hidden from the sidebar
 (`origin: 'subagent'`) but they are transcripts of the deleted chat, so they are purged with it — breadth-first over the
-parent chain, bounded at 500 ids, each one re-checked for liveness before the purge starts.
+parent chain, bounded at 500 ids, and any descendant that is still running is stopped and awaited like the target.
 
 ---
 
-## 4. Concurrency and the live-session rule
+## 4. Concurrency and the running-turn rule
 
-The rule is: **a session attached to an Agent is refused** (`ctx.agents.get(id)` or `ctx.sessions.get(id)`), with a
-client-side message telling the user to switch chats first.
+The Host keeps a Session and its Agent **loaded** after the operator switches away; "loaded" is not "open". The first
+version of this plugin treated a loaded Agent as a blocker, which meant a chat the operator had closed hours earlier was
+refused with "this chat is open" — a false positive reported against `dsh-chat-delete`.
 
-That is stricter than strictly required. A third-party implementation
-(`dsh-plugin-session-cleaner`) reports that on Windows the log is opened with `FILE_SHARE_DELETE` and the write claim is
-the kernel semaphore above, so its directory can be removed while the app still has the session loaded; it only refuses
-when a running Agent cannot be stopped. The real blocker is not the file — it is step 7 that does not exist: **DSH
-exposes no way to release an in-memory `Session`**, so the Host would keep a live object bound to a deleted path.
+The shipped lifecycle signal is narrower, and it is public: `@deepseek-ai/dsh-agent/src/archive-admission.ts` answers
+the `turn` family of `workspace/session-activity` only while `lookup(sessionId)?.status === 'running'`
+(`AgentStatus = 'idle' | 'running'`), and its `workspace/session-stop` handler cancels exactly that Agent. Archive — the
+shipped reversible operation — therefore admits a chat that is loaded but idle, and stops a running turn when the
+operator confirms. Deletion follows the same rule because it is the same question.
 
-This bundle chooses the invariant-preserving behaviour (refuse) over the convenient one (delete and let the stale
-object linger), and says so in the README. Lifting it properly requires the harness to expose session disposal, which is
-part of the upstream proposal.
+The one remaining hazard is the open write handle: a turn that refuses to settle keeps its writer live, so the delete
+waits up to 8 s and then refuses (`chat-delete/running`) rather than racing the append path. On Windows the log is
+opened with `FILE_SHARE_DELETE`, and on both platforms the claim is a kernel semaphore rather than a file lock, so a
+removal *can* succeed under a writer — this bundle simply declines to rely on that when the turn itself did not settle.
+
+A second-order consequence: after a successful delete the Host may still hold the in-memory `Session` object for a
+deleted path. DSH exposes no way to release it (that is part of the upstream proposal), so the object lingers until the
+app restarts. It is unreachable — the client archived the chat first, clearing the selection, and the roster no longer
+lists the id — and appends to a removed file cannot resurrect the directory, which is why the stop-and-settle gate
+matters more than object release.
 
 ---
 
@@ -144,10 +158,11 @@ that could call it would let a prompt-injected conversation delete history.
 
 | Failure | Result | Recovery |
 |---|---|---|
-| Session still open / running | `409 chat-delete/active`, nothing touched | Switch chats, retry |
+| Running turn that ignores the stop | `409 chat-delete/running`, nothing touched | Stop it yourself, retry |
 | Unknown or already-deleted id | `404 chat-delete/not-found` | — |
 | Log already gone, id still referenced | `200`, references and cache checkpoint cleared | None needed — this is the repair path |
-| Log locked by another process | `409 chat-delete/locked`, nothing further removed | Close the other window/process, retry |
+| A duplicate delete request for one chat | one `200` and one `404` (or two repairs) | Harmless: the purge is idempotent |
+| Log locked by another process | `409 chat-delete/locked`, nothing further removed | Close the other process, retry |
 | `rm` fails for another reason | `500 chat-delete/remove-failed`; earlier targets may be gone, later ones untouched | Retry after resolving the cause |
 | Archive refused before purge | logged; purge continues | Provider reconciles on its own |
 | Projection-cache delete fails | logged; delete still reports success | Stale record is invisible and costs one tail replay |
@@ -163,13 +178,14 @@ that could call it would let a prompt-injected conversation delete history.
 | D1 | Profile bundle, no fork | Patch `app.asar` / fork DSH | Bundles are the supported extension path; a fork would rot on every release. |
 | D2 | Raw fenced route | Typert Remote | Remote namespaces need generated schema artifacts a third-party bundle cannot produce. |
 | D3 | Legacy menu slot | Replace the workspace browser | The slot is documented for exactly this: external rows before Archive, owner-managed dismiss. |
-| D4 | Refuse live sessions | Stop then delete | Cannot release the in-memory Session; see §4. |
+| D4 | Stop, settle, then delete | Refuse a loaded session | "Loaded" is not "open" (see §4); refusing residency produced false "this chat is open" errors. A running turn is stopped and awaited instead. |
 | D5 | Archive before purge | Purge only | Reuses `workspace/session-stop` and follow-up admission instead of duplicating job/schedule/worktree cleanup. |
 | D6 | Logs before bookkeeping | Bookkeeping first | Failure then degrades to "hidden", never "resurrected". |
 | D7 | Delete descendants | Parent only | Subagent transcripts are part of the chat; leaving them defeats "permanent". |
-| D8 | No bulk in v1 | Selection UI | The shipped sidebar has no plugin-addressable multi-select; bulk needs a new surface, not a new handler. |
+| D8 | Bulk over the archived set | Selection UI | The shipped sidebar exposes single-session and archived-set seats; multi-select would mean replacing the workspace browser. |
 | D9 | No agent tool | `delete_chat` tool | Destructive, irreversible, user-authority only. |
 | D10 | MIT, no dependencies | Bundled client build | Plain module-loader factory keeps the browser half auditable in one file. |
+| D11 | Archive through the client's own flow first | POST only | `uiWorkspace.archiveSession` stops work and clears the open selection, so the UI never keeps showing a conversation whose log is being removed. |
 
 ---
 

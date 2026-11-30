@@ -5,32 +5,37 @@ transcript on disk forever. This bundle adds a real delete for the Web GUI.
 
 ## What it does
 
-Right-click a chat in the sidebar (or use its **…** menu) and choose
-**Delete permanently…**. The confirmation names the chat and warns that the
-action cannot be undone. Confirming removes the chat immediately; no reload is
-needed.
+Choose **Delete permanently…** from a chat's **…** menu. The confirmation names
+the chat and warns that the action cannot be undone. Confirming removes the chat
+immediately; no reload is needed. Deleting the chat you have open is allowed: the
+browser half archives it first, which clears the open selection, then removes it.
 
-Deleting removes, for the chosen chat and every subagent transcript it
-produced:
+The sidebar-foot action beside Settings opens the same confirmation for **every
+archived chat at once**, names the count, and purges them one at a time; chats
+that survive are reported by count.
+
+Deleting removes, for the chosen chat and every subagent transcript it produced:
 
 - the stored Session log directory under `DSH_HOME/sessions/` (the transcript
   and its older format generations);
 - that chat's derived projection-cache checkpoint;
 - its workspace membership, archive entry, and pin entry.
 
-Before anything on disk disappears, the chat is archived with
-`stopActivity`, so running work stops and the shipped providers schedule
+Before anything on disk disappears, a turn that is still running is stopped the
+way the Stop button stops it, and the delete waits (up to 8 s) for it to settle.
+The chat is then archived with `stopActivity`, so the shipped providers schedule
 their own archive follow-ups (background jobs, schedules, Git worktrees).
 
 ## When deletion is refused
 
-A chat that is still attached to a live Agent — the chat you have open, or one
-that is generating a response — is refused with **"This chat is open. Switch
-to another chat, then delete it."** Its log has an open write handle, so
-removing the directory underneath it is not safe. Switch away from the chat
-first; its row then stays deletable.
+A chat whose running turn ignores the stop and outlives the settle window is
+refused with **"This chat is still finishing a response. Stop it, then delete the
+chat."** Only then is its log writer still live. A chat that is merely loaded —
+switched away from, not generating — is not refused.
 
-A chat that no longer exists resolves as **"This chat no longer exists."**
+A chat that no longer exists resolves as **"This chat no longer exists."** A chat
+whose log is already gone but whose id is still archived, pinned, or accounted is
+repaired instead: its bookkeeping and leftover checkpoint are cleared.
 
 ## What it does not remove
 
@@ -45,5 +50,7 @@ A chat that no longer exists resolves as **"This chat no longer exists."**
 
 The Host half answers `POST /chat-delete/delete` with
 `{ "sessionId": "<id>" }` behind the connection trust fence, and reports
-`{ "ok": true, "deleted": <count> }` on success. The browser half registers a
-row in `sidebar.workspaces.session.menu.item` and a dialog in `shell.overlay`.
+`{ "ok": true, "deleted": <count>, "cleared": <count>, "stopped": <count> }` on
+success. The browser half registers a row in
+`sidebar.workspaces.session.menu.item`, an action in `sidebar.footer.action`, and
+two dialogs plus a notice in `shell.overlay`.

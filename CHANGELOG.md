@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.0
+
+- A chat that is loaded but idle is no longer refused. The Host keeps a Session and its Agent resident after the
+  operator switches away, so the old residency check reported "This chat is open" for chats that were not open. Deletion
+  now follows the shipped lifecycle signal (`AgentStatus === 'running'`, the same one `workspace/session-activity` uses).
+- A running turn no longer refuses the delete by itself: it is stopped with `agent.cancel({ kind: 'user' })` and the
+  delete waits up to 8 s for it to settle. Only a turn that outlives the window refuses, with `409 chat-delete/running`.
+- The success payload also reports `stopped`: how many turns the delete had to stop.
+- **Bulk delete**: a sidebar-foot action purges the whole archived set after one confirmation naming the count, one
+  Host call per chat, with a partial-failure report. The action renders only while the archived set is non-empty.
+- The browser half archives the chat through the shipped `uiWorkspace.archiveSession(…, { stopActivity: true })` before
+  calling the route, so deleting the chat you have open clears the selection first and leaves no view bound to a removed
+  log.
+- Contract test covers idle-versus-running admission, the settle window, a running subagent, and the ungrouped-chat
+  shape.
+
 ## 1.0.1
 
 - Deletion is now idempotent from the bookkeeping side: when a Session's stored log is already gone but its id is still
