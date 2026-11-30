@@ -25,7 +25,7 @@ argues for the upstream API that would make this plugin unnecessary.
 | **Surface** | `⋯` / right-click menu on any chat → **Delete permanently…**; a sidebar-foot action → **delete every archived chat at once** |
 | **Removes** | the session log directory, its projection-cache checkpoint, workspace membership, archive and pin entries, and all subagent transcripts of that chat |
 | **Stops first** | a turn that is still running is stopped (`agent.cancel`) and given up to 8 s to settle; only a turn that refuses to settle refuses the delete |
-| **Resident rows** | a chat whose Session the Host cannot unload is hidden behind the archive filter, then cleaned up on the next app start |
+| **Resident rows** | a chat whose Session the Host cannot unload is dropped from every open window at once and kept behind the archive filter, then cleaned up on the next app start |
 | **Ships as** | a local DSH profile bundle (`dsh.bundle.patch` + a browser half in `dsh.client`) |
 | **Verified on** | DSH `0.2.2-rc.5`, Windows 11, Desktop profile |
 | **Not verified** | rendered dialogs and a real click — no browser automation was available (see [VERIFICATION.md](docs/VERIFICATION.md)) |
@@ -66,9 +66,9 @@ flowchart LR
   E0 --> E["1 · archive(stopActivity)<br/>schedule follow-ups"]
   E --> F["2 · remove log directories<br/>target + subagent transcripts"]
   F --> G["3 · projection cache<br/>deleteMany(ids)"]
-  G --> H["4 · registry bookkeeping<br/>detach · unarchive · unpin"]
-  H --> I["200 { ok, deleted }"]
-  I --> J["sessions.refresh()<br/>row disappears in place"]
+  G --> H["4 · registry bookkeeping<br/>detach · hide while resident · unpin"]
+  H --> I["5 · api-session/removed<br/>every window drops the row"]
+  I --> J["200 { ok, deleted, hidden }"]
 ```
 
 The ordering is the design, not an implementation detail:
@@ -83,9 +83,13 @@ The ordering is the design, not an implementation detail:
    path: it asks `sessionPersistence.stat(id)` for `location.path` and removes that session's own directory.
 3. **Drop the derived checkpoint.** Projection-cache records are disposable, but leaving one behind leaves a chat's
    title and stats on disk after a "permanent" delete.
-4. **Clear the registry.** Workspace membership, archive set and pin set are cleaned last, best-effort. If one of those
-   writes fails the transcript is already gone, and the sidebar projection already hides a session whose header is
-   missing — so the UI converges on "gone" instead of breaking.
+4. **Clear the registry.** Workspace membership and pins are cleaned, and the archive entry is kept only while the
+   Session is still resident so a re-list cannot bring the row back. Best-effort: if one of those writes fails the
+   transcript is already gone, and the sidebar projection already hides a session whose header is missing — so the UI
+   converges on "gone" instead of breaking.
+5. **Announce the removal.** `ctx.emit('api-session/removed', id)` is the same relay the session controller emits when it
+   disposes a Session; every connected browser applies it as a list mutation and drops the row immediately, with no
+   roster refresh to wait on.
 
 ---
 
@@ -121,9 +125,9 @@ archived-set action in `sidebar.footer.action`, two confirmation dialogs and one
 `shell.overlay`. Deleting a chat goes through the shipped `uiWorkspace.archiveSession(…, { stopActivity: true })` first:
 that stops a running turn and, when the chat is the one on screen, clears the selection — so the UI never keeps pointing
 at a log the Host is about to remove. The Host call itself is a document-relative `fetch`, the same carrier the shipped
-`open-in-app` plugin uses, followed by a Session-roster refresh so rows disappear without a reload. The bulk action purges
-the archived set one chat at a time through the same route, so a single failure does not abort the batch; it acts only on
-chats the report says still exist.
+`open-in-app` plugin uses, and the Host then announces the removal through `api-session/removed`, so every open window
+drops the row without any roster refresh. The bulk action purges the archived set one chat at a time through the same
+route, so a single failure does not abort the batch; it acts only on chats the report says still exist.
 
 **Resident rows.** The roster (`sessionQuery.listSessions`) lists every Session the Host still holds, even after its log
 is deleted, and no plugin may release one (`AgentHandle.dispose()` is the creating consumer's capability). Deleting the

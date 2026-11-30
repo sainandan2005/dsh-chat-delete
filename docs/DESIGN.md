@@ -170,6 +170,10 @@ The route is destructive, so its admission is explicit and narrow:
 The plugin deliberately exposes **no** model-facing tool. Irreversible deletion is a user-authority action: an agent
 that could call it would let a prompt-injected conversation delete history.
 
+The companion route `POST /chat-delete/archived` is **read-only** and sits behind the same fence; it returns only the
+archived ids that still resolve to a stored transcript, so the bulk surface can avoid offering a chat that no longer
+exists. It accepts no session id and performs no mutation.
+
 ---
 
 ## 6. Failure modes
@@ -186,8 +190,8 @@ that could call it would let a prompt-injected conversation delete history.
 | Archive refused before purge | logged; purge continues | Provider reconciles on its own |
 | Projection-cache delete fails | logged; delete still reports success | Stale record is invisible and costs one tail replay |
 | Checkpoint recreated for a resident Session after the delete (quit-time flush) | no user-visible effect | Reconciliation prunes checkpoints that resolve to no stored log at the next start |
-| `detachSession` / `unarchive` fails | logged; delete still reports success | Id is invisible (header gone) and pruned on the next mutation |
-| Client `sessions.refresh()` fails | row stays until the next refresh | Manual reload |
+| `detachSession` / `unarchive` / archive-hide fails | logged; delete still reports success | Id is invisible (header gone) and pruned on the next mutation |
+| A window misses the removal announcement (disconnected socket) | its row stays until that window's next list read | Reload that window |
 
 ---
 

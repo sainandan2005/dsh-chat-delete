@@ -424,6 +424,8 @@ window.__ModuleLoader__.load({
 
     /** Map a Host refusal code to localized copy, else keep the Host message. */
     function failureMessage(code, message, t) {
+      // `chat-delete/active` was the 1.0 code for the same refusal; map it too so
+      // a stale Host half still explains itself.
       if (code === 'chat-delete/running' || code === 'chat-delete/active') return t('error.running');
       if (code === 'chat-delete/not-found') return t('error.notFound');
       return message === '' ? t('error.failed') : message;
