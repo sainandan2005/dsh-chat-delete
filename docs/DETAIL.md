@@ -15,11 +15,10 @@ archived chat at once**, names the count, and purges them one at a time; chats
 that survive are reported by count. It only offers chats that still have a
 stored transcript.
 
-Deleting a chat that DSH still has loaded while the app runs cannot unload it
-(plugins cannot release a live Session), so the row is moved behind the
-sidebar's archived filter instead of disappearing outright. Close and reopen DSH
-to clear it completely; the plugin removes the leftover archive entry at the next
-start.
+Deleting a chat that DSH still has loaded while the app runs cannot unload it (plugins cannot release a live Session),
+so the row is removed from every open window immediately (the Host announces it through DSH's own `api-session/removed`
+relay) and kept behind the sidebar's archived filter in case a page reload re-lists it. Close and reopen DSH to clear it
+completely; the plugin removes the leftover archive entry at the next start.
 
 Deleting removes, for the chosen chat and every subagent transcript it produced:
 

@@ -126,11 +126,13 @@ the archived set one chat at a time through the same route, so a single failure 
 chats the report says still exist.
 
 **Resident rows.** The roster (`sessionQuery.listSessions`) lists every Session the Host still holds, even after its log
-is deleted, and no plugin may release one (`AgentHandle.dispose()` is the creating consumer's capability). A deleted chat
-whose Session is still resident would therefore reappear as a row — and, with its workspace membership gone, under
-**Ungrouped**. The Host keeps that chat's archive entry so the sidebar's archive filter hides the row, and a
-reconciliation pass clears those entries (and stale archive/pin entries left by an earlier process) once the Session is
-no longer resident.
+is deleted, and no plugin may release one (`AgentHandle.dispose()` is the creating consumer's capability). Deleting the
+row therefore uses the shipped removal relay: the Host emits `api-session/removed` — the same event the session
+controller emits when a Session is disposed — and every connected browser drops the row through its normal list mutation,
+with no roster refresh to wait on or hang. While the Session stays resident, the delete also keeps the chat's archive
+entry so that a later re-list (a page reload within the same app run) still hides it; the reconciliation pass clears
+those entries once the Session is gone, and drops projection checkpoints that reappear for a deleted resident Session
+(the quit path can flush one), so derived state — titles, stats — does not outlive the delete either.
 
 Why a raw route instead of a Typert Remote? A third-party bundle cannot generate the Typert schema artifacts that the
 shipped `dsh-api-*` packages compile against; a fence-guarded route is the supported pattern for plugin-owned Host
@@ -169,9 +171,10 @@ The contract test drives the real `deleteChat` against a fake Host context and a
 are purged and unrelated sessions are untouched; an **idle-but-loaded** Agent does not block; a **running** turn is
 cancelled and the delete proceeds once it settles; a turn that refuses to settle refuses the delete with
 `chat-delete/running` **before** any archive, stat, cache or bookkeeping call; an unknown id reports not-found with no
-disk work; an orphaned reference is repaired; a **resident ghost** is hidden rather than refused; reconciliation drops
-archive/pin entries that no longer resolve and leaves real chats and resident ghosts alone; and archive precedes removal,
-which precedes bookkeeping.
+disk work; an orphaned reference is repaired; a **resident ghost** is hidden rather than refused; every purged chat is
+announced through `api-session/removed` and a refusal announces nothing; reconciliation drops archive/pin entries that
+no longer resolve and leaves real chats and resident ghosts alone; and archive precedes removal, which precedes
+bookkeeping.
 
 Live checks on the running Host:
 
@@ -197,10 +200,10 @@ only come from the registered route's own first line. Full commands, environment
   waits up to 8 s for it to settle. A turn that outlives that window keeps its log writer live — the refusal says which
   chat is still working, and retrying after Stop succeeds. A chat that is merely loaded (switched away from, not
   generating) is deleted without ceremony.
-- **A deleted chat can stay resident until DSH restarts.** The Host cannot unload a Session from a plugin, and its roster
-  keeps listing resident Sessions, so the delete hides that row behind the archive filter instead of removing it outright.
-  Close and reopen DSH to clear it completely; the plugin's reconciliation pass also removes the leftover archive entry
-  then.
+- **A deleted chat can stay resident until DSH restarts.** The Host cannot unload a Session from a plugin, so the delete
+  tells every window to drop the row (`api-session/removed`) and hides it behind the archive filter in case a page
+  reload re-lists it. Close and reopen DSH to clear the leftover entry completely; the plugin's reconciliation pass also
+  removes it then.
 - **A chat whose log is already gone can still be repaired.** Deleting it again clears the stale archive, pin and
   workspace entries and the leftover projection checkpoint instead of answering "not found" — the cleanup is
   idempotent, so a half-finished earlier attempt never leaves a row that can't be removed.

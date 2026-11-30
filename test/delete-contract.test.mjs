@@ -52,11 +52,11 @@ const fixtures = [target, child, grandchild, unrelated, ungrouped, idle, quick, 
  */
 function fakeContext({
   running = [], resident = [], stored = [], stubborn: unmovable = [], archived = [], pinned = [], workspaces = [],
-  events = [],
+  events = [], cacheKeys: initialCacheKeys = [],
 } = {}) {
   const headers = fixtures.map(entry => entry.header)
   const byId = new Map(fixtures.map(entry => [entry.header.id, entry]))
-  const state = { archived: [...archived], pinned: [...pinned] }
+  const state = { archived: [...archived], pinned: [...pinned], cache: [...initialCacheKeys] }
   const statuses = new Map([...running.map(id => [id, 'running']), ...resident.map(id => [id, 'idle'])])
   const liveIds = new Set([...statuses.keys(), ...stored])
   const agentOf = (id) => {
@@ -75,6 +75,7 @@ function fakeContext({
   })
   const ctx = {
     logger: { info: () => {}, warn: (message) => calls.push(['warn', message]) },
+    emit(name, id) { calls.push(['emit', name, id]) },
     get(name) {
       if (name === 'agents') return { get: agentOf }
       if (name === 'sessions') {
@@ -119,7 +120,15 @@ function fakeContext({
             return {
               table(tableName) {
                 assert.equal(tableName, 'sessions')
-                return { async deleteMany(keys) { calls.push(['cache', ...keys]); return keys.length } }
+                return {
+                  * keys() { yield* state.cache },
+                  async deleteMany(keys) {
+                    calls.push(['cache', ...keys])
+                    const present = keys.filter(key => state.cache.includes(key))
+                    state.cache = state.cache.filter(key => !keys.includes(key))
+                    return present.length
+                  },
+                }
               },
             }
           },
@@ -159,6 +168,12 @@ const destructiveCalls = (list) => list.filter(call =>
   assert.deepEqual(calls.filter(call => call[0] === 'cache')[0].slice(1).sort(),
     ['session-child', 'session-grandchild', 'session-target'])
   assert.equal(state.archived.includes('session-target'), false, 'archive entry cleared')
+  assert.deepEqual(
+    calls.filter(call => call[0] === 'emit').map(call => call[2]).sort(),
+    ['session-child', 'session-grandchild', 'session-target'],
+    'every purged chat is announced to connected browsers')
+  assert.ok(calls.filter(call => call[0] === 'emit').every(call => call[1] === 'api-session/removed'),
+    'the announcement uses the shipped removal relay')
   const order = calls.map(call => call[0])
   assert.equal(order.includes('archive'), false, 'an already-archived chat is not archived again')
   assert.ok(order.indexOf('stat') < order.indexOf('cache'), 'log removal precedes cache cleanup')
@@ -208,6 +223,7 @@ const destructiveCalls = (list) => list.filter(call =>
   })
   assert.equal(existsSync(stubborn.directory), true, 'the log survives the refusal')
   assert.deepEqual(destructiveCalls(calls), [], 'no archive, cache, or bookkeeping work')
+  assert.deepEqual(calls.filter(call => call[0] === 'emit'), [], 'no removal announcement on a refusal')
 }
 
 // 5. The same rule covers a running subagent transcript.
@@ -372,6 +388,22 @@ const destructiveCalls = (list) => list.filter(call =>
 
   assert.deepEqual(result.hidden, [])
   assert.equal(state.archived.includes('session-blank'), false)
+}
+
+// 15. Reconciliation prunes projection checkpoints that resolve to no stored
+//     log — the leftover a resident Session's quit-time flush can recreate.
+{
+  calls.length = 0
+  const { ctx, state } = fakeContext({
+    resident: ['session-vanished'],
+    events: ['session-vanished'],
+    cacheKeys: ['session-other', 'session-vanished', 'session-ghost'],
+  })
+  const result = await reconcileStaleReferences(ctx)
+
+  assert.deepEqual([...result.pruned].sort(), ['session-ghost', 'session-vanished'])
+  assert.deepEqual(state.cache, ['session-other'],
+    'a stored chat keeps its checkpoint; ghosts lose theirs')
 }
 
 rmSync(root, { recursive: true, force: true })

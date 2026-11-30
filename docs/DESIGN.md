@@ -76,8 +76,10 @@ deleteChat(sessionId, { runningGraceMs })
   ├─ 4. logs             for each id: stat(id).location.path → rm(dirname)
   ├─ 5. cache            storageDomain.get('session_projcache')
   │                        .table('sessions').deleteMany(ids)
-  └─ 6. bookkeeping      workspaces: detachSession(id)
-                         registry:   unarchiveSession(id), unpinSession(id)
+  ├─ 6. bookkeeping      workspaces: detachSession(id)
+  │                      registry:   keep/add archive entry for a resident id,
+  │                                  unarchive an unloaded one, unpin
+  └─ 7. announce         ctx.emit('api-session/removed', id) for every target
 ```
 
 ### Why each phase is where it is
@@ -101,6 +103,10 @@ header, and an orphaned cache record or workspace id is invisible, self-healing 
 
 **Best-effort 5–6.** After the transcript is unrecoverable, returning a failure would be a lie the user cannot act on.
 Each failure is logged with enough detail to repair it by hand (`chat-delete: ... failed`).
+
+**7 last.** `api-session/removed` is a client list mutation: announcing it before the durable state settled would drop the
+row while a later failure left the chat still present. Emitting it after bookkeeping also means a browser that re-lists
+immediately finds the archive entry already durable.
 
 ### Descendants
 
@@ -131,15 +137,19 @@ A second-order consequence is the interesting one: after a successful delete the
 `Session` object for a deleted path, and **nothing lets a plugin release it**. `AgentHandle.dispose()` belongs to the
 consumer that created the Agent, while `ctx.agents.get()` hands out a bare `Agent` with no teardown. The roster is built
 from `sessionQuery.listSessions()`, whose corpus is `persistence.list()` ∪ `ctx.sessions.list()` (`dsh-session-query`,
-`src/corpus.ts`) — the second half lists resident Sessions **even when their stored log is gone**. Clearing the archive
-entry and workspace membership therefore left a deleted chat as a live row with no account, which the sidebar rendered
-under **Ungrouped**; this was reported against `dsh-chat-delete` as "they were unarchived and placed in ungrouped".
+`src/corpus.ts`) — the second half lists resident Sessions **even when their stored log is gone**.
 
-The fix keeps the archive entry for exactly those ids. The shipped sidebar hides archived rows, so the row disappears
-immediately even though the Session is still resident; the queue of invisible rows is bounded (only chats deleted in this
-process), and the reconciliation pass clears the entries once the process no longer holds the Session. Two consequences
-are documented for users: such a chat is *hidden, not unloaded*, until DSH restarts, and the read-only
-`/chat-delete/archived` route exists so the bulk surface can tell a real archived chat from one of these markers.
+Two things follow, and the first version of the fix had neither. The Client has a removal relay: it applies
+`api-session/removed` as a list mutation (`handleSessionRemoved` in `dsh-api-session-controller`'s client manager), and
+the session controller emits that event on `session/disposed`. A plugin may emit the same event, so the Host announces
+every purged id and each connected window drops the row immediately — no roster refresh, which a plugin cannot make
+reliable and which would re-list a resident Session anyway. Second, while the Session stays resident a page reload
+re-lists it, so the delete keeps the chat's archive entry: the shipped sidebar hides archived rows, and the entry is
+cleared by reconciliation once the process no longer holds the Session.
+
+Earlier versions relied on `sessions.refresh()` for this and exposed two failure modes that users hit: rows reappearing
+under **Ungrouped** (membership cleared, roster stale) and a bulk dialog stuck on "Deleting 1 of 1…" because the refresh
+it awaited never settled. The delete now has no dependency on that call at all.
 
 ---
 
@@ -168,13 +178,14 @@ that could call it would let a prompt-injected conversation delete history.
 |---|---|---|
 | Running turn that ignores the stop | `409 chat-delete/running`, nothing touched | Stop it yourself, retry |
 | Unknown or already-deleted id | `404 chat-delete/not-found` | — |
-| Log gone, Session resident (ghost of a delete) | `200` with `hidden: 1`; the row is moved behind the archive filter | None — a restart drops the Session and reconciliation clears the entry |
+| Log gone, Session resident (ghost of a delete) | `200` with `hidden: 1`; the row is removed from every window and kept behind the archive filter for a re-list | None — a restart drops the Session and reconciliation clears the entry |
 | Log gone, id still referenced | `200`, references and cache checkpoint cleared | None needed — this is the repair path |
 | A duplicate delete request for one chat | one `200` and one `404` (or two repairs) | Harmless: the purge is idempotent |
 | Log locked by another process | `409 chat-delete/locked`, nothing further removed | Close the other process, retry |
 | `rm` fails for another reason | `500 chat-delete/remove-failed`; earlier targets may be gone, later ones untouched | Retry after resolving the cause |
 | Archive refused before purge | logged; purge continues | Provider reconciles on its own |
 | Projection-cache delete fails | logged; delete still reports success | Stale record is invisible and costs one tail replay |
+| Checkpoint recreated for a resident Session after the delete (quit-time flush) | no user-visible effect | Reconciliation prunes checkpoints that resolve to no stored log at the next start |
 | `detachSession` / `unarchive` fails | logged; delete still reports success | Id is invisible (header gone) and pruned on the next mutation |
 | Client `sessions.refresh()` fails | row stays until the next refresh | Manual reload |
 
@@ -195,8 +206,9 @@ that could call it would let a prompt-injected conversation delete history.
 | D9 | No agent tool | `delete_chat` tool | Destructive, irreversible, user-authority only. |
 | D10 | MIT, no dependencies | Bundled client build | Plain module-loader factory keeps the browser half auditable in one file. |
 | D11 | Archive through the client's own flow first | POST only | `uiWorkspace.archiveSession` stops work and clears the open selection, so the UI never keeps showing a conversation whose log is being removed. |
-| D12 | Keep a hidden archive entry for a resident chat | Clear every reference | The roster lists resident Sessions even without their log (§4), so clearing bookkeeping makes the row reappear under Ungrouped. Hiding is the only lever a plugin has; reconciliation removes the entry after a restart. |
-| D13 | Read-only `/chat-delete/archived` route | Client infers from the archive set | The bulk surface must not offer a chat whose delete would only re-hide a row; only the Host can tell which archive entries still resolve to a transcript. |
+| D12 | Announce removal with `api-session/removed` | Wait for `sessions.refresh()` | The Client already applies that event as a list mutation; a refresh is unreliable from a plugin, re-lists resident Sessions, and a hung one wedged the UI (reported as a dialog stuck on "Deleting 1 of 1…"). |
+| D13 | Keep an archive entry while the Session is resident | Assume the row is gone after the announcement | A page reload re-lists a resident Session; the archive filter is what keeps it hidden until the process drops it and reconciliation clears the entry. |
+| D14 | Read-only `/chat-delete/archived` route | Client infers from the archive set | The bulk surface must not offer a chat whose delete would only re-hide a row; only the Host can tell which archive entries still resolve to a transcript. |
 
 ---
 

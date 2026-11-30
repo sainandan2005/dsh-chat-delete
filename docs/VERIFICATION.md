@@ -43,11 +43,14 @@ filesystem fixtures (ten temporary session directories, one with a child and a g
   the courtesy archive is rolled back, no pin entry is touched, and the idempotent detach is still attempted;
 - a **resident ghost** (log gone, Session still held by the Host) is not a 404: it reports `hidden: 1` and keeps an
   archive entry so the row is filtered out instead of appearing under Ungrouped;
+- **every purged chat is announced through `api-session/removed`** — the shipped relay the Client applies as a list
+  mutation — and a refused delete announces nothing;
 - **reconciliation** drops archive and pin entries that no longer resolve, leaves entries whose log exists or whose
-  Session is resident, and hides a visible resident ghost that still has events (a blank, unmaterialized Session is left
-  visible);
+  Session is resident, hides a visible resident ghost that still has events (a blank, unmaterialized Session is left
+  visible), and prunes projection checkpoints that resolve to no stored log while keeping a stored chat's checkpoint;
 - ordering: the courtesy archive precedes the removal `stat`; log removal precedes cache cleanup, which precedes
-  bookkeeping.
+  bookkeeping, which precedes the removal announcement.
+- the delete path itself never calls `sessions.refresh()`, so a stalled roster refresh cannot wedge a dialog.
 
 Run it: `node test/delete-contract.test.mjs` (Node 24, no dependencies).
 
@@ -78,8 +81,33 @@ archivedSessionIds: [session-9f7e9d53-…, session-9377caa8-…, session-65e11f5
 
 They are the ids whose stored logs the delete had already removed, so the only way reconciliation could find them was the
 Host's resident `Session` list — proving the roster was listing deleted sessions because the Host still held them, not
-because their logs survived. Their rows moved behind the archive filter without any further delete, and the logs,
+because their logs survived. Their rows were hidden behind the archive filter without any further delete, and the logs,
 bookkeeping and projection checkpoints stayed deleted.
+
+The current build goes further: it announces each purged id through `api-session/removed`, which the Client applies as a
+list mutation, so the row is dropped rather than only filtered out. That relay is asserted in the contract test; the
+browser-side effect is not (see §5).
+
+### 2a2. Leftover checkpoints pruned in the field
+
+Deletes performed before the reconciliation pass ran left four projection checkpoints behind — the resident Sessions'
+quit-time flush recreated them after their logs had been deleted. After the plugin was reloaded with the pruning pass,
+exactly those four files disappeared:
+
+```text
+session-65e11f59-….json, session-9377caa8-….json, session-9f7e9d53-….json, session-ac730735-….json
+```
+
+Every remaining checkpoint belongs to a session whose log is still on disk. So the derived state — titles, stats — no
+longer outlives a "permanent" delete, even for a chat the Host could not unload.
+
+### 2b. Bulk-dialog stall
+
+The earlier build awaited `sessions.refresh()` after a delete. Two field symptoms — deleted chats reappearing under
+Ungrouped, and a bulk dialog frozen on "Deleting 1 of 1…" — are both consistent with that refresh never settling: the
+roster stayed stale while workspace events re-grouped the row, and the dialog's `await` never continued. The current
+delete contains no call to `refresh()` at all, so neither symptom can depend on it; the row update rides the removal
+relay instead.
 
 ## 3. Client registration
 
@@ -109,8 +137,9 @@ Registration proves the browser module loaded and applied. It does not prove the
   the route by the fence probes; the two have not been exercised together through a real session cookie.
 - **macOS / Linux.** The Windows-specific behaviour discussed in `DESIGN.md` is reported by prior art and by the
   backend's own README; no non-Windows run was performed.
-- **A full app restart after the 1.1.0 change.** The Host half was reloaded through the plugin manager's bundle toggle
-  and the fence probes re-run; a restart of the Desktop app itself was not performed, so a cold-load path is unproven.
+- **A controlled cold-start test.** The Host half was reloaded through the plugin manager's bundle toggle and the fence
+  probes re-run. The Desktop app has since been restarted by the operator: the resident ghosts disappeared and their
+  archive entries were pruned, which exercises the cold-load path in the field but not as a repeatable test.
 
 ## 6. How to reproduce end to end
 

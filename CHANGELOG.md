@@ -7,14 +7,23 @@
   now follows the shipped lifecycle signal (`AgentStatus === 'running'`, the same one `workspace/session-activity` uses).
 - A deleted chat whose Session the Host still holds no longer reappears as an **Ungrouped** row. The roster
   (`sessionQuery.listSessions`) lists resident Sessions even after their log is gone, and no plugin may release one, so
-  the delete keeps (or adds) the chat's archive entry: the sidebar's archive filter hides the row until the app restarts.
-  A reconciliation pass then clears those entries, and also drops stale archive/pin entries left by an earlier process.
+  the Host now announces every purged id through the shipped `api-session/removed` relay: each connected browser applies
+  it as a list mutation and drops the row at once. The delete also keeps the chat's archive entry while it is resident,
+  so a later re-list (a page reload in the same app run) still hides it; reconciliation clears those entries and any
+  stale archive/pin entries left by an earlier process.
+- The dialogs no longer wait for `sessions.refresh()`. That call was the cause of two reported symptoms: a deleted chat
+  reappearing under Ungrouped because the roster was stale, and a bulk dialog stuck on "Deleting 1 of 1…" because the
+  refresh it awaited never settled. The delete is now independent of it.
 - New read-only `POST /chat-delete/archived` reports which archived ids still resolve to a stored transcript. The bulk
   action combines it with the page's own record of hidden chats, so it never offers a chat whose delete would only hide
   a row.
 - A running turn no longer refuses the delete by itself: it is stopped with `agent.cancel({ kind: 'user' })` and the
   delete waits up to 8 s for it to settle. Only a turn that outlives the window refuses, with `409 chat-delete/running`.
 - The success payload also reports `stopped` (turns stopped) and `hidden` (resident rows kept behind the archive filter).
+- A resident Session's projection checkpoint can be written again *after* its log is deleted (the quit path flushes
+  the projection cache), which would leave derived state — titles, stats — on disk for a chat that no longer exists.
+  The reconciliation pass now prunes checkpoints that resolve to no stored log, so "permanent" means the derived state
+  goes too. Four such leftovers from earlier test deletes were removed on the first pass.
 - **Bulk delete**: a sidebar-foot action purges the whole archived set after one confirmation naming the count, one
   Host call per chat, with a partial-failure report. The action renders only while the archived set holds a chat that
   still exists.

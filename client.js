@@ -11,8 +11,9 @@
  * Deleting goes through the shipped archive flow first: that stops a running
  * turn, and — when the chat is the one on screen — clears the selection, so the
  * UI never keeps pointing at a log the Host is about to remove. Confirming then
- * posts to `/chat-delete/delete` and refreshes the Session roster so rows
- * disappear without a reload.
+ * posts to `/chat-delete/delete`; the Host removes the row in every connected
+ * window through the shipped `api-session/removed` relay, so nothing waits on a
+ * roster refresh.
  *
  * The row lives in the legacy `sidebar.workspaces.session.menu.item` seat. The
  * bulk action lives in `sidebar.footer.action`, beside Settings. Dialogs and the
@@ -316,14 +317,13 @@ window.__ModuleLoader__.load({
     }
 
     /** Renders the pending bulk request, or nothing. */
-    function BulkDialog({ useBulkRequest, purgeOne, refreshSessions, showNotice, markHidden, dismissBulk, t }) {
+    function BulkDialog({ useBulkRequest, purgeOne, showNotice, markHidden, dismissBulk, t }) {
       const request = useBulkRequest((value) => value);
       if (request === null) return null;
       return h(BulkForm, {
         key: request.sessionIds.join(','),
         request,
         purgeOne,
-        refreshSessions,
         showNotice,
         markHidden,
         onSettled: dismissBulk,
@@ -333,9 +333,11 @@ window.__ModuleLoader__.load({
 
     /**
      * One bulk request's dialog. The purge runs one id at a time through the
-     * same Host route, so a single locked log does not abort the batch.
+     * same Host route, so a single locked log does not abort the batch. The
+     * Host notifies every browser as each chat is removed, so the dialog closes
+     * as soon as the loop finishes instead of waiting on a roster refresh.
      */
-    function BulkForm({ request, purgeOne, refreshSessions, showNotice, markHidden, onSettled, t }) {
+    function BulkForm({ request, purgeOne, showNotice, markHidden, onSettled, t }) {
       const total = request.sessionIds.length;
       const [busy, setBusy] = React.useState(false);
       const [done, setDone] = React.useState(0);
@@ -359,12 +361,6 @@ window.__ModuleLoader__.load({
           }
           setDone(index + 1);
         }
-        try {
-          await refreshSessions();
-        } catch {
-          // The deletes already landed; a refresh failure only delays the rows.
-        }
-        void refreshArchivedLive();
         const deleted = total - failures.length;
         showNotice({
           message: failures.length === 0
@@ -446,9 +442,6 @@ window.__ModuleLoader__.load({
         // The Host's report of archived ids that still have a transcript, so the
         // bulk action never offers a chat the delete would only mark hidden.
         const archivedLive = createStore(null);
-        // Resolved per call, not at apply time: a service that mounts later
-        // must still be found, and a missing one only degrades the extras.
-        const sessions = () => ctx.get('sessions');
         // The shipped workspace flow: archiving stops a running turn and clears
         // the selection when the chat is the one on screen.
         const uiWorkspace = () => ctx.get('uiWorkspace');
@@ -497,8 +490,6 @@ window.__ModuleLoader__.load({
           return payload;
         };
 
-        const refreshSessions = () => sessions()?.refresh();
-
         /** Re-read which archived chats still exist; the footer hides until known. */
         const refreshArchivedLive = async () => {
           try {
@@ -527,11 +518,9 @@ window.__ModuleLoader__.load({
           }
           const payload = await purgeOne(sessionId);
           if (payload !== null && payload.hidden > 0) markHidden(sessionId);
-          try {
-            await refreshSessions();
-          } catch {
-            // The delete already succeeded; a refresh failure only delays the row.
-          }
+          // The Host notifies every browser as the chat is removed, so the row
+          // goes away without a roster refresh (which would list a resident
+          // Session again and can stall the UI).
           void refreshArchivedLive();
           deleteNotice.set({ message: t('toast.deleted', { title }) });
         };
@@ -590,7 +579,6 @@ window.__ModuleLoader__.load({
             inject: () => ({
               hooks: { bulkRequest },
               purgeOne,
-              refreshSessions,
               showNotice,
               markHidden,
               dismissBulk,

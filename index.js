@@ -204,22 +204,24 @@ async function settleRunning(ctx, targets, graceMs, pollMs = RUNNING_POLL_MS) {
 async function reconcileStaleReferences(ctx) {
   const persistence = ctx.get('sessionPersistence')
   const registry = ctx.get('workspaceRegistry')
-  if (persistence === undefined || registry === undefined) return { unarchived: [], unpinned: [], hidden: [] }
+  if (persistence === undefined || registry === undefined) {
+    return { unarchived: [], unpinned: [], hidden: [], pruned: [] }
+  }
+  let stored
+  try {
+    stored = new Set((await persistence.list()).map(entry => entry.header.id))
+  } catch (error) {
+    // Without a trustworthy listing, absence proves nothing; do nothing.
+    ctx.logger.warn(`chat-delete: reconciliation could not list stored sessions: ${String(error)}`)
+    return { unarchived: [], unpinned: [], hidden: [], pruned: [] }
+  }
   const sessions = ctx.get('sessions')?.list() ?? []
   const live = new Set(sessions.map(session => session.id))
   const unarchived = []
   const unpinned = []
   const hidden = []
   for (const session of sessions) {
-    if (registry.archivedSessionIds.includes(session.id)) continue
-    let snapshot
-    try {
-      snapshot = await persistence.stat(session.id)
-    } catch {
-      // An unreadable artifact is not proof of absence; leave the row alone.
-      continue
-    }
-    if (snapshot !== undefined) continue
+    if (stored.has(session.id) || registry.archivedSessionIds.includes(session.id)) continue
     // A resident Session with events but no stored artifact is the ghost of an
     // earlier delete: the roster lists it because the Host cannot unload it.
     // Hide that row behind the archive filter; a blank Session (no events) is
@@ -239,15 +241,7 @@ async function reconcileStaleReferences(ctx) {
     }
   }
   for (const id of registry.archivedSessionIds) {
-    if (live.has(id)) continue
-    let snapshot
-    try {
-      snapshot = await persistence.stat(id)
-    } catch {
-      // An unreadable artifact is not proof of absence; leave the entry alone.
-      continue
-    }
-    if (snapshot !== undefined) continue
+    if (live.has(id) || stored.has(id)) continue
     try {
       await registry.unarchiveSession(id)
       unarchived.push(id)
@@ -256,14 +250,7 @@ async function reconcileStaleReferences(ctx) {
     }
   }
   for (const id of registry.pinnedSessionIds) {
-    if (live.has(id)) continue
-    let snapshot
-    try {
-      snapshot = await persistence.stat(id)
-    } catch {
-      continue
-    }
-    if (snapshot !== undefined) continue
+    if (live.has(id) || stored.has(id)) continue
     try {
       await registry.unpinSession(id)
       unpinned.push(id)
@@ -271,14 +258,37 @@ async function reconcileStaleReferences(ctx) {
       ctx.logger.warn(`chat-delete: dropping the stale pin entry for '${id}' failed: ${String(error)}`)
     }
   }
-  if (unarchived.length > 0 || unpinned.length > 0 || hidden.length > 0) {
+  // A resident Session's projection checkpoint can be rewritten after its log is
+  // deleted (the quit path flushes it), which would recreate derived state for a
+  // chat that no longer exists. Drop checkpoints that resolve to no stored log:
+  // ghosts, and any checkpoint left behind by an earlier process. A live Session
+  // whose log is still pending materialization is listed by `persistence.list`
+  // and therefore keeps its checkpoint.
+  const pruned = []
+  const domain = ctx.get('storageDomain')?.get('session_projcache')
+  if (domain !== undefined) {
+    try {
+      const table = domain.table('sessions')
+      for (const key of table.keys()) {
+        const id = String(key)
+        if (stored.has(id)) continue
+        if (live.has(id) && !hidden.includes(id)) continue
+        pruned.push(key)
+      }
+      if (pruned.length > 0) await table.deleteMany(pruned)
+    } catch (error) {
+      ctx.logger.warn(`chat-delete: pruning leftover projection checkpoints failed: ${String(error)}`)
+      pruned.length = 0
+    }
+  }
+  if (unarchived.length > 0 || unpinned.length > 0 || hidden.length > 0 || pruned.length > 0) {
     ctx.logger.info(
       `chat-delete: cleared ${String(unarchived.length)} stale archive and `
       + `${String(unpinned.length)} stale pin entr${unarchived.length + unpinned.length === 1 ? 'y' : 'ies'}, `
-      + `hid ${String(hidden.length)} resident ghost(s)`,
+      + `hid ${String(hidden.length)} resident ghost(s), pruned ${String(pruned.length)} checkpoint(s)`,
     )
   }
-  return { unarchived, unpinned, hidden }
+  return { unarchived, unpinned, hidden, pruned }
 }
 
 /**
@@ -516,6 +526,21 @@ async function deleteChat(ctx, sessionId, options = {}) {
           ctx.logger.warn(`chat-delete: clearing the pin entry for '${id}' failed: ${String(error)}`)
         }
       }
+    }
+  }
+
+  // Tell every connected browser to drop the row now. `api-session/removed` is
+  // the shipped removal relay (the session controller emits it on
+  // `session/disposed`, and the Client applies it as a list mutation), so a
+  // delete does not depend on a roster refresh — a refresh would list the
+  // Session again while it is still resident, and a hung refresh would leave
+  // the UI stuck. Emitted last, after the archive set is durable, so a later
+  // re-list still hides a resident row.
+  for (const id of targets) {
+    try {
+      ctx.emit('api-session/removed', id)
+    } catch (error) {
+      ctx.logger.warn(`chat-delete: notifying clients about '${id}' failed: ${String(error)}`)
     }
   }
 
