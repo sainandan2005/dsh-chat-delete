@@ -3,7 +3,7 @@
 This document is the engineering rationale behind `dsh-chat-delete`: which harness invariants constrain the change, how
 the purge pipeline respects them, and what a first-class API in the harness would need to look like.
 
-Everything here was checked against DSH `0.2.2-rc.5`, whose packages ship their `src/` alongside `lib/`. File paths in
+Everything here was checked against DSH `0.3.0-rc.1`, whose packages ship their `src/` alongside `lib/`. File paths in
 this document refer to packages inside the installed Harness.
 
 ---
@@ -159,7 +159,7 @@ The route is destructive, so its admission is explicit and narrow:
 
 | Layer | Control | Failure |
 |---|---|---|
-| Transport | `connection.requestRejection(req)` — Host/Origin fence plus the browser login cookie | `401` / `403` before any Host work |
+| Transport | `auth: 'required'` on the route — the Connection service's `webserver/authorize` listener applies the Host/Origin fence plus the browser login cookie | `401` / `403` before any Host work |
 | Method | `POST` only | `405` |
 | Media type | exactly `application/json` | `415` |
 | Body size | 16 KiB ceiling, stream drained past it | `413` |

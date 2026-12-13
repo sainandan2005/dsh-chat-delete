@@ -7,10 +7,10 @@ apart.
 
 | | |
 |---|---|
-| DSH | `0.2.2-rc.5` (Desktop packaging, `app.asar`) |
+| DSH | `0.3.0-rc.1` (Desktop packaging, `app.asar`) |
 | Profile | `desktop` |
 | OS | Windows 11 |
-| Node (test runtime) | `v24.11.0` |
+| Node (test runtime) | `v24.22.3` |
 | Install mode | local directory bundle, linked into the profile |
 
 ## 1. Contract test
@@ -19,10 +19,12 @@ apart.
 node --check index.js
 node --check client.js
 node test/delete-contract.test.mjs
+node test/route-contract.test.mjs
 ```
 
 ```text
 chat-delete contract test: PASS
+chat-delete route contract test: PASS
 ```
 
 The test imports the real `deleteChat` from `index.js` and drives it against a fake Host context built from real
@@ -53,6 +55,36 @@ filesystem fixtures (ten temporary session directories, one with a child and a g
 - the delete path itself never calls `sessions.refresh()`, so a stalled roster refresh cannot wedge a dialog.
 
 Run it: `node test/delete-contract.test.mjs` (Node 24, no dependencies).
+
+### 1a. The 0.3.0 break and its regression test
+
+The reported symptom on DSH `0.3.0-rc.1` was an empty **HTTP 400** for every delete. The cause was a removed API, not
+a bad request:
+
+- the route handler opened with `ctx.connection.requestRejection(req)`;
+- the running `connection` Service exposes only `rpc`, `fetch`, `browserPeer`, `allowsRemoteAuthorities`,
+  `createSharedFetchHandler`, `admit`, `createPeer`, and `authentication` — `requestRejection` is gone;
+- a full-text scan of all 4,546 source/built files in the installed packages finds **zero** occurrences of
+  `requestRejection`;
+- so the call threw a `TypeError` inside the handler before a status line was written, and `WebServer`'s last-resort
+  guard (the catch around request dispatch) answered `400` with an empty body. The browser parses no body and falls
+  back to `HTTP 400`.
+
+The port relies on the Host's fence instead: the route declares `auth: 'required'`, and
+`HostConnectionService`'s `webserver/authorize` listener performs the Host/Origin check and credential verification
+before dispatch (the same 401/403/503 refusals the manual call produced).
+
+`test/route-contract.test.mjs` is the guard. It mounts the real `apply()` in a context with **no `connection`
+service** and drives the handlers directly, so any future reach for a removed member fails the test with the thrown
+error rather than passing a status assertion.
+
+### 1b. Reload behavior of a linked bundle
+
+A local directory bundle is a link into the profile (`node_modules/@local/chat-delete` → the repository), and profile
+HMR watches the profile roots, not the link target. Checked directly: a temporary anonymous probe route added to
+`index.js` still answered `404` four seconds later, so the running Host had kept the old module. **Editing a linked Host
+half needs a restart (or a bundle off/on) before the change is live.** The 401 probes below were taken against the old
+module, whose fence behaviour is unchanged by the port.
 
 ## 2. Live Host checks
 

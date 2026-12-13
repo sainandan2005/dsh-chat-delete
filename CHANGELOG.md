@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.0
+
+- **DSH 0.3.0 port.** The Host half no longer calls `connection.requestRejection()`, a member the 0.3.0 Connection
+  service removed. That call threw `TypeError: ctx.connection.requestRejection is not a function` inside the route
+  handler before any response was written, so the Web server's last-resort guard answered an empty **HTTP 400** for
+  every delete — and the browser, unable to parse an empty body, could only render the literal text `HTTP 400`.
+- The fence is unchanged in effect and now owned by the Host: both routes declare `auth: 'required'`, and the shipped
+  Connection service applies its Host/Origin check plus credential verification through `webserver/authorize` before
+  dispatch. `inject` therefore drops `connection`.
+- `engines.dsh: "^0.3.0-rc.1"` pins the API level, so a future breaking release refuses to load instead of mounting a
+  route that throws. The manifest previously declared no DSH requirement at all, which is why 0.3.0 accepted a bundle
+  verified on 0.2.2-rc.5.
+- New **route contract test** mounts the real `apply()` into a context with no `connection` service and drives every
+  wire case (`200`, `404`, `405`, `413`, `415`, `400`), plus asserts both routes declare `auth: 'required'`. That is the
+  regression test the removed API would have tripped.
+- `docs/UPGRADING.md` records the compatibility gate, the exact set of DSH surfaces this bundle consumes, and the
+  procedure for re-verifying after a DSH upgrade.
+
 ## 1.1.0
 
 - A chat that is loaded but idle is no longer refused. The Host keeps a Session and its Agent resident after the

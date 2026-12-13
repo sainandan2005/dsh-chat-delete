@@ -25,8 +25,18 @@ import { dirname, isAbsolute, parse } from 'node:path'
 
 export const name = 'chat-delete'
 
-/** The web-server route carrier and the connection trust fence. */
-export const inject = ['webServer', 'connection']
+/**
+ * The web-server route carrier.
+ *
+ * `connection` is deliberately not a dependency any more. Since DSH 0.3.0 a
+ * registered route defaults to `auth: 'required'`, and the shipped Connection
+ * service applies its Host/Origin check plus credential verification through the
+ * `webserver/authorize` bail before the handler runs. The manual
+ * `connection.requestRejection()` call this bundle used to make was removed from
+ * that service, so calling it threw inside the handler before any response was
+ * written — which surfaced as an empty HTTP 400.
+ */
+export const inject = ['webServer']
 
 /** Absolute route path; the browser addresses the document-relative form. */
 const ROUTE_PATH = '/chat-delete/delete'
@@ -557,17 +567,12 @@ async function deleteChat(ctx, sessionId, options = {}) {
 // Exported for the bundle's own contract test; the Loader ignores extra names.
 export { deleteChat, reconcileStaleReferences }
 
-/** Register the delete route behind the connection trust fence. */
+/**
+ * Register the two routes. Both declare `auth: 'required'` explicitly: the
+ * Host's `webserver/authorize` listener then rejects an untrusted authority or a
+ * request without a valid credential before dispatch, and the handler never runs.
+ */
 export function apply(ctx) {
-  /** Answer an untrusted cross-site request; true when the request was rejected. */
-  const rejected = (req, res) => {
-    const rejection = ctx.connection.requestRejection(req)
-    if (rejection === undefined) return false
-    res.statusCode = rejection
-    res.end()
-    return true
-  }
-
   // Entries left by an earlier process cannot resolve to a stored log. One pass
   // shortly after mount keeps them from accumulating as invisible archive rows;
   // the first delete awaits the same pass so a request never races it.
@@ -587,8 +592,8 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PATH,
+    auth: 'required',
     handler: async (req, res) => {
-      if (rejected(req, res)) return
       if (req.method !== 'POST') {
         sendMethodNotAllowed(res)
         return
@@ -647,8 +652,8 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ARCHIVED_PATH,
+    auth: 'required',
     handler: async (req, res) => {
-      if (rejected(req, res)) return
       if (req.method !== 'POST') {
         sendMethodNotAllowed(res)
         return

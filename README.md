@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/sainandan2005/dsh-chat-delete/actions/workflows/ci.yml/badge.svg)](https://github.com/sainandan2005/dsh-chat-delete/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0A0E14)](LICENSE)
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-CC0000)](https://github.com/deepseek-ai/deepseek-harness)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.3.0--rc.1-CC0000)](https://github.com/deepseek-ai/deepseek-harness)
 [![Platform](https://img.shields.io/badge/verified%20on-Windows%20Desktop-0A0E14)](#verification)
 
 DeepSeek Harness ships **Archive** for a chat. Archive hides the session and moves it out of every list — but the
@@ -27,8 +27,9 @@ argues for the upstream API that would make this plugin unnecessary.
 | **Stops first** | a turn that is still running is stopped (`agent.cancel`) and given up to 8 s to settle; only a turn that refuses to settle refuses the delete |
 | **Resident rows** | a chat whose Session the Host cannot unload is dropped from every open window at once and kept behind the archive filter, then cleaned up on the next app start |
 | **Ships as** | a local DSH profile bundle (`dsh.bundle.patch` + a browser half in `dsh.client`) |
-| **Verified on** | DSH `0.2.2-rc.5`, Windows 11, Desktop profile |
-| **Not verified** | an automated rendering test or a non-Windows run; the UI itself was exercised by hand on the author's Desktop (see [VERIFICATION.md](docs/VERIFICATION.md)) |
+| **Targets** | DSH `0.3.0-rc.1`, Windows 11, Desktop profile |
+| **Verified** | contract + route tests on Node 24; live route fence, client slots, and bundle activation on DSH `0.3.0-rc.1` |
+| **Not verified** | the end-to-end delete through the UI on `0.3.0-rc.1` (last manual pass: `0.2.2-rc.5`), an automated rendering test, a non-Windows run — see [VERIFICATION.md](docs/VERIFICATION.md) |
 
 ---
 
@@ -58,7 +59,7 @@ composition *is* the interesting engineering problem, and it is what this reposi
 flowchart LR
   A["Session menu row<br/>sidebar.workspaces.session.menu.item"] --> B["Confirmation dialog<br/>shell.overlay"]
   A2["Archived-set action<br/>sidebar.footer.action"] --> B2["Bulk confirmation<br/>shell.overlay"]
-  B -->|"POST /chat-delete/delete"| C{"connection.requestRejection"}
+  B -->|"POST /chat-delete/delete"| C{"required route auth<br/>Host/Origin + credential fence"}
   B2 -->|"POST /chat-delete/delete, once per chat"| C
   C -->|"401 / 403"| X["Refused before any Host work"]
   C -->|"owner peer"| D["deleteChat()"]
@@ -108,12 +109,16 @@ overlay layer.
 > The package is `@local/chat-delete` and marked `"private": true` on purpose: this is a profile bundle, not an npm
 > package. Renaming it only changes the Loader row.
 
+Upgrading DSH itself? See **[docs/UPGRADING.md](docs/UPGRADING.md)** — the compatibility gate, the exact surface list to
+check against a release, and the re-verification procedure.
+
 ---
 
 ## How it is built
 
-**Host half — [`index.js`](index.js).** A Cordis plugin declaring `inject: ['webServer', 'connection']`. It registers
-`POST /chat-delete/delete`, applies `connection.requestRejection()` before touching anything, validates the wire body
+**Host half — [`index.js`](index.js).** A Cordis plugin declaring `inject: ['webServer']`. It registers
+`POST /chat-delete/delete` with `auth: 'required'` — DSH's own `webserver/authorize` fence rejects an untrusted
+authority or a missing credential before the handler runs — validates the wire body
 (`application/json`, 16 KiB ceiling, session-id whitelist), and composes the purge from the existing services:
 `sessionPersistence`, `workspaceRegistry`, `storageDomain`, and the in-memory `sessions`/`agents` registries (for
 residency and the `running` status the shipped archive admission also uses). A second, read-only route —
@@ -169,6 +174,8 @@ Everything below was run against the installed build, not inferred from source:
 ```text
 $ node test/delete-contract.test.mjs
 chat-delete contract test: PASS
+$ node test/route-contract.test.mjs
+chat-delete route contract test: PASS
 ```
 
 The contract test drives the real `deleteChat` against a fake Host context and asserts: target + subagent transcripts
@@ -179,6 +186,13 @@ disk work; an orphaned reference is repaired; a **resident ghost** is hidden rat
 announced through `api-session/removed` and a refusal announces nothing; reconciliation drops archive/pin entries that
 no longer resolve and leaves real chats and resident ghosts alone; and archive precedes removal, which precedes
 bookkeeping.
+
+The **route contract test** mounts the real `apply()` into a Host context that has **no `connection` service**, then
+drives each handler exactly as the Web server would: a valid delete answers `200` with the success payload, an unknown
+id answers JSON `404`, and the owned refusals answer `405` / `413` / `415` / `400` with their codes. It also asserts
+both routes declare `auth: 'required'`. If a handler reached for a removed service member again, the test would fail
+with the thrown error instead of a status — which is exactly the regression that shipped as an empty HTTP 400 on
+DSH 0.3.0.
 
 Live checks on the running Host:
 
@@ -193,7 +207,7 @@ Live checks on the running Host:
 | Bundle installation | `application: applied`, row `include:chat-delete` |
 
 The 401/405 pair is what proves the route exists *and* is fenced: an unregistered POST path answers 405, so the 401 can
-only come from the registered route's own first line. Full commands, environment, and the unverified remainder:
+only come from the registered route's required-auth fence. Full commands, environment, and the unverified remainder:
 **[docs/VERIFICATION.md](docs/VERIFICATION.md)**.
 
 ---
@@ -254,10 +268,12 @@ client.js                    Browser plugin: menu row, archived-set action, dial
 cordis.patch.yml             Profile row inserted by the bundle
 locale/                      Plugin Manager metadata (en, zh)
 docs/DESIGN.md               Harness internals, invariants, failure modes, decision log
+docs/UPGRADING.md            DSH upgrade gate, consumed surfaces, re-verification procedure
 docs/PRIOR-ART.md            Ecosystem survey and honest positioning
 docs/UPSTREAM-PROPOSAL.md    Deletion API proposal for the DSH persistence seam
 docs/VERIFICATION.md         Commands, evidence, unverified remainder
 test/delete-contract.test.mjs  Node contract test for the destructive path
+test/route-contract.test.mjs   Node route test for the HTTP surface (mounts with no `connection` service)
 .github/workflows/ci.yml     Syntax + contract test on every push
 ```
 
@@ -265,7 +281,8 @@ test/delete-contract.test.mjs  Node contract test for the destructive path
 
 ```bash
 node --check index.js && node --check client.js   # syntax
-node test/delete-contract.test.mjs                # contract test
+node test/delete-contract.test.mjs                # destructive-path contract
+node test/route-contract.test.mjs                 # HTTP surface contract
 ```
 
 No build step, no runtime dependencies, no bundler: the Host half is plain Node ESM and the browser half is a plain
